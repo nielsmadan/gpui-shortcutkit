@@ -1,0 +1,638 @@
+use std::collections::HashMap;
+
+use gpui::{
+    App, AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
+    Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+};
+use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::tab::{Tab, TabBar};
+use gpui_component::{ActiveTheme, Disableable, Sizable, WindowExt, h_flex, v_flex};
+use shortcutkit_core::action::ActionRef;
+use shortcutkit_core::conflicts::ConflictSeverity;
+use shortcutkit_core::headless::{KeyBindings, KeyBindingsGroup};
+
+use crate::registry::{GpuiShortcutRegistry, RegistryEvent};
+use crate::ui::conflicts::highest_conflict_severity;
+use crate::ui::row::{KeyBindingsStyle, ShortcutRowView};
+use crate::ui::scope_policy::ScopePolicy;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextLayout {
+    #[default]
+    Stacked,
+    Picker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyBindingsPresentation {
+    Standalone { search: bool, layout: ContextLayout },
+    Embedded,
+}
+
+impl Default for KeyBindingsPresentation {
+    fn default() -> Self {
+        Self::Standalone {
+            search: true,
+            layout: ContextLayout::Stacked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextPickerItem {
+    pub context_id: String,
+    pub display_name: String,
+    pub highest_severity: Option<ConflictSeverity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextPickerEvent {
+    Selected(String),
+}
+
+impl EventEmitter<ContextPickerEvent> for ContextPickerView {}
+
+pub struct ContextPickerView {
+    items: Vec<ContextPickerItem>,
+    selected_index: usize,
+}
+
+impl ContextPickerView {
+    pub fn new(items: Vec<ContextPickerItem>, selected_context_id: Option<&str>) -> Self {
+        let selected_index = selected_context_id
+            .and_then(|id| items.iter().position(|item| item.context_id == id))
+            .unwrap_or(0);
+        Self {
+            items,
+            selected_index,
+        }
+    }
+
+    pub fn set_items(
+        &mut self,
+        items: Vec<ContextPickerItem>,
+        selected_context_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.items = items;
+        self.selected_index = selected_context_id
+            .and_then(|id| self.items.iter().position(|item| item.context_id == id))
+            .unwrap_or_else(|| self.selected_index.min(self.items.len().saturating_sub(1)));
+        cx.notify();
+    }
+
+    pub fn selected_context_id(&self) -> Option<&str> {
+        self.items
+            .get(self.selected_index)
+            .map(|item| item.context_id.as_str())
+    }
+
+    pub fn items(&self) -> &[ContextPickerItem] {
+        &self.items
+    }
+}
+
+impl Render for ContextPickerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger_color = cx.theme().danger;
+        let warning_color = cx.theme().warning;
+        let weak = cx.weak_entity();
+        let mut bar = TabBar::new(("shortcutkit-context-picker", cx.entity_id()))
+            .segmented()
+            .small()
+            .selected_index(self.selected_index)
+            .on_click(move |index, _, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(item) = this.items.get(*index) {
+                        this.selected_index = *index;
+                        let id = item.context_id.clone();
+                        cx.emit(ContextPickerEvent::Selected(id));
+                        cx.notify();
+                    }
+                });
+            });
+
+        for item in &self.items {
+            let mut tab = Tab::new().label(item.display_name.clone());
+            if let Some(severity) = item.highest_severity {
+                let dot_color = match severity {
+                    ConflictSeverity::Error => danger_color,
+                    ConflictSeverity::Warning => warning_color,
+                };
+                tab = tab.suffix(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color));
+            }
+            bar = bar.child(tab);
+        }
+
+        bar
+    }
+}
+
+fn build_picker_items(groups: &[KeyBindingsGroup]) -> Vec<ContextPickerItem> {
+    groups
+        .iter()
+        .map(|group| {
+            let highest_severity = group
+                .entries
+                .iter()
+                .filter_map(|entry| highest_conflict_severity(&entry.conflicts))
+                .max();
+            ContextPickerItem {
+                context_id: group.context_id.clone(),
+                display_name: group.display_name.clone(),
+                highest_severity,
+            }
+        })
+        .collect()
+}
+
+pub struct KeyBindingsView {
+    registry: Entity<GpuiShortcutRegistry>,
+    context_id: Option<String>,
+    presentation: KeyBindingsPresentation,
+    style: KeyBindingsStyle,
+    search_input: Entity<InputState>,
+    search_query: String,
+    context_picker: Entity<ContextPickerView>,
+    selected_context_id: Option<String>,
+    rows: HashMap<ActionRef, Entity<ShortcutRowView>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl KeyBindingsView {
+    pub fn new(
+        registry: Entity<GpuiShortcutRegistry>,
+        context_id: Option<String>,
+        presentation: KeyBindingsPresentation,
+        style: KeyBindingsStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts…"));
+
+        let (row_specs, picker_items) = {
+            let reg = registry.read(cx);
+            let groups = visible_groups(reg, context_id.as_deref());
+            let picker_items = build_picker_items(&groups);
+            let mut row_specs = Vec::new();
+            for group in groups {
+                let scope_policy = reg
+                    .core()
+                    .context_scope(&group.context_id)
+                    .map(ScopePolicy::from)
+                    .unwrap_or(ScopePolicy::Local);
+                for entry in group.entries {
+                    row_specs.push((scope_policy, entry));
+                }
+            }
+            (row_specs, picker_items)
+        };
+
+        let mut rows = HashMap::with_capacity(row_specs.len());
+        for (scope_policy, entry) in row_specs {
+            let action_ref = ActionRef::new(entry.context_id.clone(), entry.action_id.clone());
+            let row = cx.new(|cx| {
+                ShortcutRowView::from_entry(
+                    registry.clone(),
+                    scope_policy,
+                    entry,
+                    style,
+                    window,
+                    cx,
+                )
+            });
+            rows.insert(action_ref, row);
+        }
+
+        let initial_selected = picker_items.first().map(|item| item.context_id.clone());
+        let context_picker =
+            cx.new(|_| ContextPickerView::new(picker_items, initial_selected.as_deref()));
+
+        let search_sub = cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.search_query = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        let picker_sub = cx.subscribe(
+            &context_picker,
+            |this, _, event: &ContextPickerEvent, cx| {
+                let ContextPickerEvent::Selected(id) = event;
+                this.selected_context_id = Some(id.clone());
+                cx.notify();
+            },
+        );
+        let registry_sub = cx.subscribe(&registry, |this, _, event: &RegistryEvent, cx| {
+            if matches!(event, RegistryEvent::BindingsChanged) {
+                this.refresh_picker(cx);
+                cx.notify();
+            }
+        });
+
+        Self {
+            registry,
+            context_id,
+            presentation,
+            style,
+            search_input,
+            search_query: String::new(),
+            context_picker,
+            selected_context_id: initial_selected,
+            rows,
+            _subscriptions: vec![search_sub, picker_sub, registry_sub],
+        }
+    }
+
+    pub fn search_input(&self) -> &Entity<InputState> {
+        &self.search_input
+    }
+
+    pub fn context_picker(&self) -> &Entity<ContextPickerView> {
+        &self.context_picker
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.search_query
+    }
+
+    pub fn selected_context_id(&self) -> Option<&str> {
+        self.selected_context_id.as_deref()
+    }
+
+    pub fn set_search_query(
+        &mut self,
+        query: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = query.into();
+        self.search_query = query.clone();
+        self.search_input.update(cx, |input, cx| {
+            input.set_value(query, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn set_style(&mut self, style: KeyBindingsStyle, cx: &mut Context<Self>) {
+        if self.style != style {
+            self.style = style;
+            for row in self.rows.values() {
+                row.update(cx, |row, cx| row.set_style(style, cx));
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn row_for(&self, action: &ActionRef) -> Option<&Entity<ShortcutRowView>> {
+        self.rows.get(action)
+    }
+
+    pub fn filtered_bindings(&self, cx: &App) -> KeyBindings {
+        let groups = visible_groups(self.registry.read(cx), self.context_id.as_deref());
+        KeyBindings { groups }.filter(&self.search_query)
+    }
+
+    pub fn displayed_groups(&self, cx: &App) -> Vec<KeyBindingsGroup> {
+        let (layout, is_standalone) = match self.presentation {
+            KeyBindingsPresentation::Standalone { layout, .. } => (layout, true),
+            KeyBindingsPresentation::Embedded => (ContextLayout::Stacked, false),
+        };
+        let show_picker = is_standalone
+            && layout == ContextLayout::Picker
+            && self.context_id.is_none()
+            && self.search_query.trim().is_empty();
+        select_display_groups(
+            self.filtered_bindings(cx),
+            show_picker,
+            self.selected_context_id.as_deref(),
+        )
+    }
+
+    pub fn has_customizations(&self, cx: &App) -> bool {
+        visible_groups(self.registry.read(cx), self.context_id.as_deref())
+            .iter()
+            .any(|group| group.entries.iter().any(|entry| entry.is_customized))
+    }
+
+    pub fn open_reset_all_dialog(&self, window: &mut Window, cx: &mut App) {
+        let registry = self.registry.clone();
+        let scoped_context = self.context_id.clone();
+        let (title, description, ok_text) = if scoped_context.is_some() {
+            (
+                "Reset Context Shortcuts?",
+                "This will restore every shortcut in this context to its default binding.",
+                "Reset Context",
+            )
+        } else {
+            (
+                "Reset All Shortcuts?",
+                "This will restore every shortcut to its default binding.",
+                "Reset All",
+            )
+        };
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let registry_ok = registry.clone();
+            let ctx_ok = scoped_context.clone();
+            alert
+                .confirm()
+                .title(title)
+                .description(description)
+                .ok_text(ok_text)
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .on_ok(move |_, _, cx| {
+                    registry_ok.update(cx, |reg, cx| match &ctx_ok {
+                        Some(id) => {
+                            reg.reset_context(id, cx);
+                        }
+                        None => {
+                            reg.reset_all(cx);
+                        }
+                    });
+                    true
+                })
+        });
+    }
+
+    fn refresh_picker(&mut self, cx: &mut Context<Self>) {
+        let items = build_picker_items(&visible_groups(
+            self.registry.read(cx),
+            self.context_id.as_deref(),
+        ));
+        if self
+            .selected_context_id
+            .as_deref()
+            .is_none_or(|id| !items.iter().any(|item| item.context_id == id))
+        {
+            self.selected_context_id = items.first().map(|item| item.context_id.clone());
+        }
+        let selected = self.selected_context_id.clone();
+        self.context_picker.update(cx, |picker, cx| {
+            picker.set_items(items, selected.as_deref(), cx);
+        });
+    }
+}
+
+fn visible_groups(
+    registry: &GpuiShortcutRegistry,
+    context_id: Option<&str>,
+) -> Vec<KeyBindingsGroup> {
+    match context_id {
+        Some(id) => registry.bindings_for(id).groups,
+        None => registry
+            .key_bindings()
+            .groups
+            .iter()
+            .filter(|group| group.include_in_settings)
+            .cloned()
+            .collect(),
+    }
+}
+
+fn select_display_groups(
+    filtered: KeyBindings,
+    show_picker: bool,
+    selected_context_id: Option<&str>,
+) -> Vec<KeyBindingsGroup> {
+    if show_picker {
+        filtered
+            .groups
+            .into_iter()
+            .filter(|group| Some(group.context_id.as_str()) == selected_context_id)
+            .collect()
+    } else {
+        filtered.groups
+    }
+}
+
+impl Render for KeyBindingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (show_search, layout, is_standalone) = match self.presentation {
+            KeyBindingsPresentation::Standalone { search, layout } => (search, layout, true),
+            KeyBindingsPresentation::Embedded => (false, ContextLayout::Stacked, false),
+        };
+        let is_searching = !self.search_query.trim().is_empty();
+        let show_picker = is_standalone
+            && layout == ContextLayout::Picker
+            && self.context_id.is_none()
+            && !is_searching;
+
+        let groups_to_render = select_display_groups(
+            self.filtered_bindings(cx),
+            show_picker,
+            self.selected_context_id.as_deref(),
+        );
+
+        let has_customizations = self.has_customizations(cx);
+        let entity_id = cx.entity_id();
+        let border_color = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let weak = cx.weak_entity();
+        let reset_label = if self.context_id.is_some() {
+            "Reset Context"
+        } else {
+            "Reset All"
+        };
+
+        let mut root = v_flex().w_full().gap_3();
+        if is_standalone {
+            root = root.h_full().min_h_0();
+        }
+
+        if is_standalone {
+            let mut toolbar = h_flex().w_full().gap_2().items_center().justify_between();
+            if show_search {
+                toolbar = toolbar.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.search_input).small().cleanable(true)),
+                );
+            } else {
+                toolbar = toolbar.child(div().flex_1());
+            }
+            toolbar = toolbar.child(
+                Button::new(("shortcutkit-reset-all", entity_id))
+                    .small()
+                    .ghost()
+                    .disabled(!has_customizations)
+                    .label(reset_label)
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_reset_all_dialog(window, cx);
+                        });
+                    }),
+            );
+            root = root.child(toolbar);
+        }
+
+        if show_picker {
+            root = root.child(self.context_picker.clone());
+        }
+
+        let mut list = v_flex()
+            .id(("shortcutkit-bindings-list", entity_id))
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_4();
+
+        if groups_to_render.is_empty() {
+            list = list.child(
+                div()
+                    .py_6()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(if is_searching {
+                        "No shortcuts match your search."
+                    } else {
+                        "No shortcuts configured."
+                    }),
+            );
+        } else {
+            for group in groups_to_render {
+                let mut section = v_flex().w_full().gap_1();
+                if self.context_id.is_none() && !show_picker {
+                    section = section.child(
+                        div()
+                            .px_2()
+                            .pb_1()
+                            .border_b_1()
+                            .border_color(border_color)
+                            .text_xs()
+                            .text_color(fg)
+                            .child(group.display_name),
+                    );
+                }
+                for entry in group.entries {
+                    let action_ref = ActionRef::new(entry.context_id, entry.action_id);
+                    if let Some(row) = self.rows.get(&action_ref) {
+                        section = section.child(row.clone());
+                    }
+                }
+                list = list.child(section);
+            }
+        }
+
+        root.child(list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use shortcutkit_core::context::ContextSpec;
+    use shortcutkit_core::define_actions;
+    use shortcutkit_core::registry::ShortcutRegistry;
+
+    use super::*;
+
+    define_actions! {
+        enum CanvasTestAction {
+            Palette {
+                id: "palette",
+                display_name: "Open Palette",
+                defaults: ["cmd+k"],
+                search_keywords: ["command"],
+            },
+            Rect {
+                id: "rect",
+                display_name: "Rectangle Tool",
+                defaults: ["r"],
+                search_keywords: ["shape"],
+            },
+            Duplicate {
+                id: "dup",
+                display_name: "Duplicate",
+                defaults: ["r"],
+            },
+        }
+    }
+
+    define_actions! {
+        enum GlobalTestAction {
+            Summon {
+                id: "summon",
+                display_name: "Summon",
+                defaults: ["ctrl+opt+space"],
+            },
+        }
+    }
+
+    define_actions! {
+        enum HiddenTestAction {
+            Secret {
+                id: "secret",
+                display_name: "Secret",
+                defaults: ["h"],
+            },
+        }
+    }
+
+    fn test_registry() -> GpuiShortcutRegistry {
+        let core = ShortcutRegistry::new(
+            vec![
+                ContextSpec::local::<CanvasTestAction>("canvas")
+                    .display_name("Canvas")
+                    .build(),
+                ContextSpec::global::<GlobalTestAction>("global")
+                    .display_name("Global")
+                    .build(),
+                ContextSpec::local::<HiddenTestAction>("hidden")
+                    .display_name("Hidden")
+                    .include_in_settings(false)
+                    .build(),
+            ],
+            Vec::<BTreeSet<String>>::new(),
+        )
+        .unwrap();
+        GpuiShortcutRegistry::new(core)
+    }
+
+    #[test]
+    fn visible_groups_hides_non_settings_contexts_unless_scoped() {
+        let reg = test_registry();
+        let all: Vec<String> = visible_groups(&reg, None)
+            .into_iter()
+            .map(|g| g.context_id)
+            .collect();
+        assert_eq!(all, vec!["canvas", "global"]);
+
+        let scoped: Vec<String> = visible_groups(&reg, Some("hidden"))
+            .into_iter()
+            .map(|g| g.context_id)
+            .collect();
+        assert_eq!(scoped, vec!["hidden"]);
+    }
+
+    #[test]
+    fn picker_selection_and_search_filtering_work_together() {
+        let reg = test_registry();
+        let groups = visible_groups(&reg, None);
+        let picker_items = build_picker_items(&groups);
+        assert_eq!(picker_items.len(), 2);
+        assert_eq!(picker_items[0].context_id, "canvas");
+        assert_eq!(
+            picker_items[0].highest_severity,
+            Some(ConflictSeverity::Error)
+        );
+        assert_eq!(picker_items[1].context_id, "global");
+        assert_eq!(picker_items[1].highest_severity, None);
+
+        let bindings = KeyBindings { groups };
+        let picker_global = select_display_groups(bindings.clone(), true, Some("global"));
+        assert_eq!(picker_global.len(), 1);
+        assert_eq!(picker_global[0].context_id, "global");
+
+        let searched = select_display_groups(bindings.filter("shape"), false, Some("global"));
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].context_id, "canvas");
+        assert_eq!(searched[0].entries.len(), 1);
+        assert_eq!(searched[0].entries[0].action_id, "rect");
+    }
+}

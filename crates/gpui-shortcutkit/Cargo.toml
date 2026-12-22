@@ -1,0 +1,20 @@
+[package]
+name = "gpui-shortcutkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["global", "ui", "commands"]
+global = ["dep:global-hotkey"]
+ui = ["dep:gpui-component"]
+commands = ["dep:gpui-component"]
+
+[dependencies]
+gpui = { workspace = true }
+shortcutkit-core = { path = "../shortcutkit-core" }
+global-hotkey = { workspace = true, optional = true }
+gpui-component = { workspace = true, optional = true }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
