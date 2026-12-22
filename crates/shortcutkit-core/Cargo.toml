@@ -1,0 +1,13 @@
+[package]
+name = "shortcutkit-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+toml_edit.workspace = true
+nucleo-matcher.workspace = true
+tempfile.workspace = true
