@@ -1,0 +1,14 @@
+# Changelog
+
+`curtains` writes each release's section from its commit messages when the release is cut.
+Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
+one is present.
+
+## 0.1.0 - 2026-12-22
+
+### Features
+
+- Add workspace scaffold and shortcutkit-core engine
+- Add gpui-shortcutkit integration, global hotkeys, UI and command palette
+- Add multi-window shortcutkit-example app
+- Publish to crates.io with a release workflow
