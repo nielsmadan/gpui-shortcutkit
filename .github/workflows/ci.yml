@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo check -p gpui-shortcutkit --no-default-features
+      - run: cargo check -p gpui-shortcutkit --no-default-features --features global
+      - run: cargo check -p gpui-shortcutkit --no-default-features --features ui
+      - run: cargo check -p gpui-shortcutkit --no-default-features --features commands
+      - run: cargo test --workspace
+      - run: cargo test --workspace --doc
