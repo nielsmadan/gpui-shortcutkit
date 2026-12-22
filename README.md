@@ -138,6 +138,31 @@ just reset-example
 just check
 ```
 
+## Releasing
+
+A release is a signed `vX.Y.Z` tag on `main`, `shortcutkit-core` and `gpui-shortcutkit` at
+that version on crates.io, and a GitHub release. Both crates share the workspace version.
+
+```bash
+just release --dry-run
+just release
+just release 0.2.0
+```
+
+[Curtaincall](https://github.com/nielsmadan/curtaincall) runs `just check` and
+`just check-package`, sets the workspace version and the `shortcutkit-core` dependency
+version, refreshes `Cargo.lock`, adds a `CHANGELOG.md` entry, and pushes `main` with the
+signed tag. `.github/workflows/release.yml` revalidates the tag, reruns the checks and
+packages both crates on macOS, publishes `shortcutkit-core` and then `gpui-shortcutkit`
+to crates.io, and creates the GitHub release with both `.crate` files.
+
+crates.io trusted publishing can only be configured once a crate exists. Publish the first
+release with a `CARGO_REGISTRY_TOKEN` secret in the `crates-io` environment, then delete it
+and add a trusted publisher on crates.io for each crate: repository
+`nielsmadan/gpui-shortcutkit`, workflow `release.yml`, environment `crates-io`. Never move
+a published tag; rerun the failed workflow, or dispatch
+`gh workflow run release.yml --ref main -f tag=v0.1.0`.
+
 ## Third-Party Crates
 
 - [`gpui`](https://crates.io/crates/gpui) `0.3` — windowing, input events, and rendering

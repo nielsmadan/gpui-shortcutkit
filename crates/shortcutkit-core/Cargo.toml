@@ -3,6 +3,11 @@ name = "shortcutkit-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Shortcut model, parser, chord matcher, conflict analysis and persistence behind gpui-shortcutkit"
+readme = "../../README.md"
+keywords = ["shortcuts", "keybindings", "hotkeys", "keyboard"]
+categories = ["gui", "config"]
 
 [dependencies]
 thiserror.workspace = true

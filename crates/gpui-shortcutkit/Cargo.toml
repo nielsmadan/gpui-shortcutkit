@@ -3,6 +3,11 @@ name = "gpui-shortcutkit"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "User-rebindable keyboard, mouse and scroll shortcuts for GPUI applications"
+readme = "../../README.md"
+keywords = ["gpui", "shortcuts", "keybindings", "hotkeys", "keyboard"]
+categories = ["gui"]
 
 [features]
 default = ["global", "ui", "commands"]
@@ -12,7 +17,7 @@ commands = ["dep:gpui-component"]
 
 [dependencies]
 gpui = { workspace = true }
-shortcutkit-core = { path = "../shortcutkit-core" }
+shortcutkit-core.workspace = true
 global-hotkey = { workspace = true, optional = true }
 gpui-component = { workspace = true, optional = true }
 

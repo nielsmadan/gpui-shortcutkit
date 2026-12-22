@@ -1,0 +1,26 @@
+{
+  "name": "gpui-shortcutkit",
+  "branch": "main",
+  "initial_version": "0.1.0",
+  "sign": true,
+  "changelog": "CHANGELOG.md",
+  "preflight": [
+    ["just", "check"],
+    ["just", "check-package"]
+  ],
+  "tools": ["git", "just", "cargo", "python3"],
+  "stages": [
+    {
+      "files": ["Cargo.toml", "Cargo.lock"],
+      "commands": [
+        ["{python}", "scripts/prepare_release.py", "{version}"],
+        ["just", "lock"]
+      ],
+      "checks": [["{python}", "scripts/package_qa.py"]],
+      "message": "chore: release {version}"
+    }
+  ],
+  "repository": "nielsmadan/gpui-shortcutkit",
+  "workflow": "release.yml",
+  "success_message": "the shortcutkit-core and gpui-shortcutkit crates on crates.io and a GitHub release"
+}

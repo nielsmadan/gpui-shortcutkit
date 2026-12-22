@@ -29,3 +29,13 @@ example:
 
 reset-example:
     cargo run -p shortcutkit-example -- --reset
+
+lock:
+    cargo update --workspace
+
+check-package:
+    python3 scripts/package_qa.py
+
+[positional-arguments]
+release *args:
+    @LEFTHOOK=0 curtains "$@"

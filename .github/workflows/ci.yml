@@ -5,19 +5,37 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: macos-15
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
           components: rustfmt, clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo check -p gpui-shortcutkit --no-default-features
-      - run: cargo check -p gpui-shortcutkit --no-default-features --features global
-      - run: cargo check -p gpui-shortcutkit --no-default-features --features ui
-      - run: cargo check -p gpui-shortcutkit --no-default-features --features commands
-      - run: cargo test --workspace
-      - run: cargo test --workspace --doc
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.11"
+
+      - uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: "1.59.0"
+
+      - name: Run the repository checks
+        run: just check
+
+      - name: Package and verify the crates
+        run: just check-package
