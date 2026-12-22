@@ -1,0 +1,17 @@
+[package]
+name = "shortcutkit-example"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs.workspace = true
+gpui.workspace = true
+gpui-component.workspace = true
+gpui-kit-assets = "1.1.0"
+gpui-platform = { version = "=0.3.0", package = "gpui_platform", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+gpui-shortcutkit = { path = "../../crates/gpui-shortcutkit" }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
