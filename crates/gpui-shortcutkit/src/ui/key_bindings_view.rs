@@ -2,11 +2,11 @@ use std::collections::HashMap;
 
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    Render, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::tab::{Tab, TabBar};
 use gpui_component::{ActiveTheme, Disableable, Sizable, WindowExt, h_flex, v_flex};
 use shortcutkit_core::action::ActionRef;
 use shortcutkit_core::conflicts::ConflictSeverity;
@@ -97,32 +97,65 @@ impl Render for ContextPickerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger_color = cx.theme().danger;
         let warning_color = cx.theme().warning;
+        let bg = cx.theme().secondary;
+        let active_bg = cx.theme().background;
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let entity_id = cx.entity_id();
         let weak = cx.weak_entity();
-        let mut bar = TabBar::new(("shortcutkit-context-picker", cx.entity_id()))
-            .segmented()
-            .small()
-            .selected_index(self.selected_index)
-            .on_click(move |index, _, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    if let Some(item) = this.items.get(*index) {
-                        this.selected_index = *index;
-                        let id = item.context_id.clone();
-                        cx.emit(ContextPickerEvent::Selected(id));
-                        cx.notify();
-                    }
-                });
-            });
 
-        for item in &self.items {
-            let mut tab = Tab::new().label(item.display_name.clone());
+        let mut bar = h_flex()
+            .id(("shortcutkit-context-picker", entity_id))
+            .w_full()
+            .flex_wrap()
+            .gap_1()
+            .p_1()
+            .rounded_md()
+            .bg(bg);
+
+        for (index, item) in self.items.iter().enumerate() {
+            let is_selected = index == self.selected_index;
+            let weak = weak.clone();
+            let mut pill = h_flex()
+                .id(("shortcutkit-context-tab", index))
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_1()
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .when(is_selected, |el| {
+                    el.bg(active_bg)
+                        .text_color(fg)
+                        .border_1()
+                        .border_color(border)
+                        .shadow_xs()
+                })
+                .when(!is_selected, |el| {
+                    el.text_color(muted).hover(|el| el.text_color(fg))
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(item) = this.items.get(index) {
+                            this.selected_index = index;
+                            let id = item.context_id.clone();
+                            cx.emit(ContextPickerEvent::Selected(id));
+                            cx.notify();
+                        }
+                    });
+                })
+                .child(item.display_name.clone());
+
             if let Some(severity) = item.highest_severity {
                 let dot_color = match severity {
                     ConflictSeverity::Error => danger_color,
                     ConflictSeverity::Warning => warning_color,
                 };
-                tab = tab.suffix(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color));
+                pill = pill.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color));
             }
-            bar = bar.child(tab);
+            bar = bar.child(pill);
         }
 
         bar
