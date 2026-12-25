@@ -430,7 +430,7 @@ impl CommandPaletteView {
         let selection_bg = self
             .appearance
             .selection_color
-            .unwrap_or_else(|| cx.theme().accent.opacity(0.18));
+            .unwrap_or(cx.theme().list_active);
 
         let title_size = self.appearance.title_font.resolved_size(m.title_font);
         let title_family = self.appearance.title_font.resolved_family(
@@ -450,7 +450,7 @@ impl CommandPaletteView {
 
         let ranges = char_indices_to_byte_ranges(&item.command.display_name, &item.name_indices);
         let highlight_style = HighlightStyle {
-            color: Some(cx.theme().accent),
+            color: Some(cx.theme().link),
             font_weight: Some(gpui::FontWeight::SEMIBOLD),
             ..Default::default()
         };
