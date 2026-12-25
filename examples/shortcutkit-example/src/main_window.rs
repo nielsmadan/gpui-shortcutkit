@@ -797,12 +797,17 @@ impl MainWindow {
             .child(
                 h_flex()
                     .w_full()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_x_3()
+                    .gap_y_1()
                     .child(
                         h_flex()
-                            .gap_3()
+                            .flex_wrap()
+                            .min_w_0()
+                            .gap_x_3()
+                            .gap_y_1()
                             .items_center()
                             .child(
                                 h_flex()
@@ -828,6 +833,7 @@ impl MainWindow {
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .gap_1()
                             .child(
                                 Button::new("canvas-add-rect")
@@ -894,10 +900,22 @@ impl MainWindow {
                     .w_full()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .text_xs()
                     .text_color(muted)
-                    .child("Opt+Scroll rotate • R/E/T add • [/] cycle • Delete remove")
-                    .child(div().truncate().child(status_line)),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child("Opt+Scroll rotate • R/E/T add • [/] cycle • Delete remove"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .child(status_line),
+                    ),
             );
 
         center.into_any_element()
