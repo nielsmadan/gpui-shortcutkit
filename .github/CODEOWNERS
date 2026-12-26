@@ -1,0 +1,5 @@
+/.github/CODEOWNERS @nielsmadan
+/.github/workflows/release.yml @nielsmadan
+/.github/workflows/actions.lock @nielsmadan
+/scripts/release.json @nielsmadan
+/scripts/prepare_release.py @nielsmadan
