@@ -4,6 +4,14 @@
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.1.1 - 2026-12-27
+
+### Fixes
+
+- Use high-contrast command palette highlight color
+- Wrap overflowing context picker tabs in settings
+- Prevent canvas header clipping in example app
+
 ## 0.1.0 - 2026-12-22
 
 ### Features
