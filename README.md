@@ -122,6 +122,24 @@ let activator = cx.new(|_| SystemGlobalActivator::new());
 activator.update(cx, |act, cx| act.start(registry.clone(), cx))?;
 ```
 
+## Contributing & Development
+
+Library users only need a standard Rust toolchain (`cargo`). Contributors working in a checkout also need:
+
+- Rust toolchain (`rustup` with `rustfmt` and `clippy` components)
+- [`just`](https://just.systems)
+- Python 3.11+ (for `just check-package`)
+- [`lefthook`](https://lefthook.dev) (for Git hooks)
+- [`curtains`](https://github.com/nielsmadan/curtaincall) (for `pre-push` hook caching and releases)
+
+After cloning, run:
+
+```bash
+just setup
+```
+
+`just setup` fetches locked Cargo dependencies, installs Git hooks via Lefthook, and runs `just doctor` to verify the checkout. Run `just check` and `just check-package` to validate changes locally (`just format`, `just lint`, and `just test` are also available).
+
 ## Running the Example App
 
 ```bash

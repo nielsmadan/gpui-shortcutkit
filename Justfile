@@ -1,17 +1,25 @@
+[private]
+default:
+    @just --list
+
+setup:
+    cargo fetch --locked
+    lefthook install
+    just doctor
+
+doctor:
+    bash scripts/doctor.sh
+
 check:
     cargo fmt --check
-    cargo clippy --workspace --all-targets -- -D warnings
-    cargo check -p gpui-shortcutkit --no-default-features
-    cargo check -p gpui-shortcutkit --no-default-features --features global
-    cargo check -p gpui-shortcutkit --no-default-features --features ui
-    cargo check -p gpui-shortcutkit --no-default-features --features commands
-    cargo test --workspace
-    cargo test --workspace --doc
+    just lint
+    just check-minimal
+    just test
 
-fmt:
+format:
     cargo fmt
 
-clippy:
+lint:
     cargo clippy --workspace --all-targets -- -D warnings
 
 test:
