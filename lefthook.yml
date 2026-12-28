@@ -1,0 +1,13 @@
+pre-commit:
+  commands:
+    format:
+      glob: "*.rs"
+      run: rustfmt --edition 2024 --check {staged_files}
+
+pre-push:
+  piped: true
+  commands:
+    check:
+      run: curtains run -- just check
+    check-package:
+      run: curtains run -- just check-package
