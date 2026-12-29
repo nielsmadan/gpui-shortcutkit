@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, Global,
     HighlightStyle, InteractiveElement, IntoElement, KeyBinding, NoAction, ParentElement, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription,
+    Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription,
     Window, WindowId, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -416,6 +416,7 @@ impl CommandPaletteView {
     fn render_row(
         &self,
         index: usize,
+        total: usize,
         item: &GpuiScoredCommand,
         entity_id: gpui::EntityId,
         cx: &Context<Self>,
@@ -499,9 +500,31 @@ impl CommandPaletteView {
         let row_id = ElementId::Name(SharedString::from(format!(
             "shortcutkit-cmd-row-{entity_id:?}-{index}"
         )));
+        let shortcut_label = item
+            .command
+            .shortcut
+            .as_ref()
+            .map(|shortcut| shortcut.display_string(self.platform));
+        let subtitle_description = item
+            .command
+            .subtitle
+            .as_ref()
+            .filter(|subtitle| !subtitle.trim().is_empty())
+            .cloned();
 
         h_flex()
             .id(row_id)
+            .role(Role::ListBoxOption)
+            .aria_label(item.command.display_name.clone())
+            .when_some(subtitle_description, |el, subtitle| {
+                el.aria_description(subtitle)
+            })
+            .when_some(shortcut_label, |el, shortcut| {
+                el.aria_keyshortcuts(shortcut)
+            })
+            .aria_selected(selected)
+            .aria_position_in_set(index + 1)
+            .aria_size_of_set(total)
             .w_full()
             .items_center()
             .justify_between()
@@ -572,6 +595,8 @@ impl Render for CommandPaletteView {
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.search_input)
+                        .role(Role::SearchInput)
+                        .aria_label("Search commands")
                         .appearance(false)
                         .cleanable(true)
                         .font_family(search_family)
@@ -582,40 +607,50 @@ impl Render for CommandPaletteView {
             );
 
         let scored = self.session.scored_commands();
-        let mut results = v_flex()
-            .id(("shortcutkit-command-results", entity_id))
-            .track_scroll(&self.scroll_handle)
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .p(px(m.list_padding))
-            .gap(px(m.row_spacing));
-
-        if scored.is_empty() {
+        let total = scored.len();
+        let body: AnyElement = if scored.is_empty() {
             let empty_text = if self.session.query().trim().is_empty() {
                 "No commands available"
             } else {
                 "No matching commands"
             };
-            results = results.child(
-                div()
-                    .w_full()
-                    .py_6()
-                    .flex()
-                    .justify_center()
-                    .text_size(px(self.appearance.title_font.resolved_size(m.title_font)))
-                    .text_color(secondary_color)
-                    .child(empty_text),
-            );
+            div()
+                .id(("shortcutkit-command-empty", entity_id))
+                .role(Role::Status)
+                .aria_label(empty_text)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .p(px(m.list_padding))
+                .py_6()
+                .flex()
+                .justify_center()
+                .text_size(px(self.appearance.title_font.resolved_size(m.title_font)))
+                .text_color(secondary_color)
+                .child(empty_text)
+                .into_any_element()
         } else {
+            let mut results = v_flex()
+                .id(("shortcutkit-command-results", entity_id))
+                .role(Role::ListBox)
+                .aria_label("Command results")
+                .track_scroll(&self.scroll_handle)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .p(px(m.list_padding))
+                .gap(px(m.row_spacing));
             for (idx, item) in scored.iter().enumerate() {
-                results = results.child(self.render_row(idx, item, entity_id, cx));
+                results = results.child(self.render_row(idx, total, item, entity_id, cx));
             }
-        }
+            results.into_any_element()
+        };
 
         v_flex()
             .id(("shortcutkit-command-palette", entity_id))
+            .role(Role::Region)
+            .aria_label("Command palette")
             .when(self.session.is_active(), |el| {
                 el.key_context(COMMAND_PALETTE_KEY_CONTEXT)
             })
@@ -643,7 +678,7 @@ impl Render for CommandPaletteView {
             })
             .child(div().w_full().p(px(m.outer_padding)).child(search_box))
             .child(div().w_full().border_b_1().border_color(border_color))
-            .child(results)
+            .child(body)
     }
 }
 

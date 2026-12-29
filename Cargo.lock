@@ -2276,6 +2276,7 @@ dependencies = [
  "global-hotkey",
  "gpui",
  "gpui-component",
+ "serde_json",
  "shortcutkit-core",
 ]
 

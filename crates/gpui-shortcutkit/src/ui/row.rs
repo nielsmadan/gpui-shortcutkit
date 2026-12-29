@@ -1,6 +1,7 @@
 use gpui::{
-    AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AppContext, Context, ElementId, Entity, Focusable as _, InteractiveElement, IntoElement,
+    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
@@ -129,6 +130,8 @@ impl ShortcutRowView {
         let alt_initial = shortcuts.get(1).cloned();
         let entity_id = cx.entity_id();
 
+        let primary_label = format!("{display_name} primary shortcut");
+        let alt_label = format!("{display_name} alternate shortcut");
         let primary_recorder = cx.new(|cx| {
             ScopedShortcutRecorder::new(
                 ("shortcut-row-primary", entity_id),
@@ -140,6 +143,7 @@ impl ShortcutRowView {
                 cx,
             )
             .placeholder("Unbound")
+            .accessibility_label(primary_label)
             .platform(platform)
         });
         let alt_recorder = cx.new(|cx| {
@@ -153,6 +157,7 @@ impl ShortcutRowView {
                 cx,
             )
             .placeholder("Add alt…")
+            .accessibility_label(alt_label)
             .platform(platform)
         });
 
@@ -300,6 +305,15 @@ impl ShortcutRowView {
         self.is_customized = entry.is_customized;
         self.conflicts = entry.conflicts;
 
+        let primary_label: SharedString = format!("{} primary shortcut", self.display_name).into();
+        let alt_label: SharedString = format!("{} alternate shortcut", self.display_name).into();
+        self.primary_recorder.update(cx, |recorder, cx| {
+            recorder.set_accessibility_label(Some(primary_label), cx);
+        });
+        self.alt_recorder.update(cx, |recorder, cx| {
+            recorder.set_accessibility_label(Some(alt_label), cx);
+        });
+
         let primary_shortcut = entry.effective_shortcuts.first().cloned();
         let alt_shortcut = entry.effective_shortcuts.get(1).cloned();
         if !self.primary_recorder.read(cx).is_recording() {
@@ -342,7 +356,15 @@ impl Render for ShortcutRowView {
                 })
             })
             .when_some(self.last_error.clone(), |col, error| {
-                col.child(div().text_xs().text_color(danger).child(error))
+                col.child(
+                    div()
+                        .id((row_id.clone(), "error"))
+                        .role(Role::Alert)
+                        .aria_label(error.clone())
+                        .text_xs()
+                        .text_color(danger)
+                        .child(error),
+                )
             });
 
         let weak = cx.weak_entity();
@@ -364,10 +386,17 @@ impl Render for ShortcutRowView {
                     .compact()
                     .ghost()
                     .label("Reset")
+                    .accessibility_label(format!("Reset {} to default binding", self.display_name))
                     .tooltip("Reset to default binding")
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             this.reset_to_default(cx);
+                            if !this.is_customized {
+                                this.primary_recorder
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .focus(window, cx);
+                            }
                         });
                     }),
             );
