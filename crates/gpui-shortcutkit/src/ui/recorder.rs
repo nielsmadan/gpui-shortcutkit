@@ -1,7 +1,8 @@
 use gpui::{
-    Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, Global,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, NoAction, ParentElement, Render,
+    Role, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
@@ -17,6 +18,35 @@ use crate::ui::render_shortcut_sequence;
 use crate::ui::scope_policy::ScopePolicy;
 
 const DEFAULT_CONTINUOUS_SENSITIVITY: f64 = 0.5;
+const RECORDER_RECORDING_KEY_CONTEXT: &str = "__gpui_shortcutkit_recorder_recording";
+const RECORDER_TRIGGER_IDLE_KEY_CONTEXT: &str = "__gpui_shortcutkit_recorder_trigger_idle";
+const RECORDER_TRIGGER_RECORDING_KEY_CONTEXT: &str =
+    "__gpui_shortcutkit_recorder_trigger_recording";
+
+struct RecorderKeyBindingsInstalled;
+impl Global for RecorderKeyBindingsInstalled {}
+
+fn ensure_recorder_keybindings(cx: &mut App) {
+    if cx.has_global::<RecorderKeyBindingsInstalled>() {
+        return;
+    }
+    cx.set_global(RecorderKeyBindingsInstalled);
+    cx.bind_keys([
+        KeyBinding::new("escape", NoAction, Some(RECORDER_RECORDING_KEY_CONTEXT)),
+        KeyBinding::new("enter", NoAction, Some(RECORDER_RECORDING_KEY_CONTEXT)),
+        KeyBinding::new("enter", NoAction, Some(RECORDER_TRIGGER_IDLE_KEY_CONTEXT)),
+        KeyBinding::new(
+            "tab",
+            NoAction,
+            Some(RECORDER_TRIGGER_RECORDING_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "shift-tab",
+            NoAction,
+            Some(RECORDER_TRIGGER_RECORDING_KEY_CONTEXT),
+        ),
+    ]);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecorderEvent {
@@ -33,11 +63,13 @@ pub struct ScopedShortcutRecorder {
     shortcut_kind: ShortcutKind,
     shortcut: Option<Shortcut>,
     placeholder: SharedString,
+    accessibility_label: Option<SharedString>,
     platform: Platform,
     is_recording: bool,
     chord_mode: bool,
     pending_step: Option<Step>,
     validation_error: Option<String>,
+    container_focus_handle: FocusHandle,
     focus_handle: FocusHandle,
     recording_guard: Option<ShortcutRecordingGuard>,
     ownership_guard: Option<WindowKeyboardOwnership>,
@@ -55,12 +87,18 @@ impl ScopedShortcutRecorder {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus_handle = cx.focus_handle();
-        let focus_out_sub = cx.on_focus_out(&focus_handle, window, |this, _event, _window, cx| {
-            if this.is_recording {
-                this.cancel_recording(cx);
-            }
-        });
+        ensure_recorder_keybindings(cx);
+        let container_focus_handle = cx.focus_handle().tab_stop(false);
+        let focus_handle = cx.focus_handle().tab_stop(true).tab_index(0);
+        let focus_out_sub = cx.on_focus_out(
+            &container_focus_handle,
+            window,
+            |this, _event, _window, cx| {
+                if this.is_recording {
+                    this.cancel_recording(cx);
+                }
+            },
+        );
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if this.is_recording && !window.is_window_active() {
                 this.cancel_recording(cx);
@@ -74,11 +112,13 @@ impl ScopedShortcutRecorder {
             shortcut_kind,
             shortcut: initial_shortcut,
             placeholder: "Click to record".into(),
+            accessibility_label: None,
             platform: Platform::current(),
             is_recording: false,
             chord_mode: false,
             pending_step: None,
             validation_error: None,
+            container_focus_handle,
             focus_handle,
             recording_guard: None,
             ownership_guard: None,
@@ -90,6 +130,18 @@ impl ScopedShortcutRecorder {
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.placeholder = placeholder.into();
         self
+    }
+
+    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessibility_label = Some(label.into());
+        self
+    }
+
+    pub fn set_accessibility_label(&mut self, label: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.accessibility_label != label {
+            self.accessibility_label = label;
+            cx.notify();
+        }
     }
 
     pub fn platform(mut self, platform: Platform) -> Self {
@@ -290,6 +342,19 @@ impl ScopedShortcutRecorder {
                 self.start_recording(window, cx);
                 window.prevent_default();
                 cx.stop_propagation();
+            } else if event.keystroke.modifiers.shift
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.function
+                && event.keystroke.key == "enter"
+                && self.scope_policy.allows_chords()
+                && self.shortcut_kind == ShortcutKind::Discrete
+            {
+                self.start_recording(window, cx);
+                self.set_chord_mode(true, cx);
+                window.prevent_default();
+                cx.stop_propagation();
             }
             return;
         }
@@ -453,10 +518,59 @@ impl Render for ScopedShortcutRecorder {
                 .into_any_element()
         };
 
+        let base_name = self.accessibility_label.as_deref().unwrap_or("Shortcut");
+        let group_label: SharedString = self
+            .accessibility_label
+            .clone()
+            .unwrap_or_else(|| "Shortcut recorder".into());
+        let trigger_label: SharedString = if is_recording {
+            if let Some(step) = &self.pending_step {
+                format!(
+                    "{base_name}: recording 2-step chord, {} pressed, press step 2",
+                    step.display_string(self.platform)
+                )
+                .into()
+            } else if chord_mode {
+                format!("{base_name}: recording 2-step chord, press step 1 of 2").into()
+            } else if self.shortcut_kind == ShortcutKind::Continuous {
+                format!("{base_name}: recording, scroll to bind").into()
+            } else {
+                format!("{base_name}: recording, press shortcut").into()
+            }
+        } else if let Some(shortcut) = &self.shortcut {
+            format!("{base_name}: {}", shortcut.display_string(self.platform)).into()
+        } else {
+            format!("{base_name}: {}", self.placeholder).into()
+        };
+        let trigger_description: SharedString = if let Some(err) = &error_text {
+            err.clone().into()
+        } else if is_recording {
+            "Press shortcut to bind, or Escape to cancel".into()
+        } else if can_use_chords && self.shortcut.is_some() {
+            "Press Enter or Space to record, Shift+Enter for a 2-step chord, Backspace to clear"
+                .into()
+        } else if can_use_chords {
+            "Press Enter or Space to record, Shift+Enter for a 2-step chord".into()
+        } else if self.shortcut.is_some() {
+            "Press Enter or Space to record, Backspace to clear".into()
+        } else {
+            "Press Enter or Space to record".into()
+        };
+
         let weak = cx.weak_entity();
+        let container_focus_handle = self.container_focus_handle.clone();
         let focus_handle = self.focus_handle.clone();
         let trigger = div()
             .id((self.id.clone(), "field"))
+            .role(Role::Button)
+            .aria_label(trigger_label)
+            .aria_description(trigger_description)
+            .key_context(if is_recording {
+                RECORDER_TRIGGER_RECORDING_KEY_CONTEXT
+            } else {
+                RECORDER_TRIGGER_IDLE_KEY_CONTEXT
+            })
+            .track_focus(&focus_handle)
             .flex()
             .flex_row()
             .items_center()
@@ -469,6 +583,9 @@ impl Render for ScopedShortcutRecorder {
             .border_color(border_color)
             .bg(bg_color)
             .cursor_pointer()
+            .capture_key_down(cx.listener(|this, event, window, cx| {
+                this.handle_key_down(event, window, cx);
+            }))
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.start_recording(window, cx);
             }))
@@ -480,18 +597,20 @@ impl Render for ScopedShortcutRecorder {
         let mut controls = h_flex().gap_1().items_center().child(trigger);
 
         if is_recording && can_use_chords {
+            let chord_tooltip = if chord_mode {
+                "Switch back to single-step recording"
+            } else {
+                "Record a 2-step chord"
+            };
             let chord_btn = Button::new((self.id.clone(), "chord-toggle"))
                 .xsmall()
                 .compact()
-                .tab_stop(false)
                 .label(if chord_mode { "1-step" } else { "+ step" })
+                .accessibility_label("2-step chord mode")
+                .toggled(chord_mode)
                 .when(chord_mode, |btn| btn.primary())
                 .when(!chord_mode, |btn| btn.ghost())
-                .tooltip(if chord_mode {
-                    "Switch back to single-step recording"
-                } else {
-                    "Record a 2-step chord"
-                })
+                .tooltip(chord_tooltip)
                 .on_click({
                     let weak = weak.clone();
                     let next_mode = !chord_mode;
@@ -510,14 +629,15 @@ impl Render for ScopedShortcutRecorder {
                 .xsmall()
                 .compact()
                 .ghost()
-                .tab_stop(false)
                 .label("Esc")
+                .accessibility_label("Cancel recording")
                 .tooltip("Cancel recording")
                 .on_click({
                     let weak = weak.clone();
-                    move |_, _, cx| {
+                    move |_, window, cx| {
                         let _ = weak.update(cx, |this, cx| {
                             this.cancel_recording(cx);
+                            this.focus_handle.focus(window, cx);
                         });
                     }
                 });
@@ -526,20 +646,41 @@ impl Render for ScopedShortcutRecorder {
 
         v_flex()
             .id(self.id.clone())
+            .role(Role::Group)
+            .aria_label(group_label)
             .gap_1()
-            .key_context("Input")
-            .track_focus(&focus_handle)
-            .tab_stop(true)
-            .tab_index(0)
-            .capture_key_down(cx.listener(|this, event, window, cx| {
-                this.handle_key_down(event, window, cx);
+            .key_context(if is_recording {
+                RECORDER_RECORDING_KEY_CONTEXT
+            } else {
+                "Input"
+            })
+            .track_focus(&container_focus_handle)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if this.is_recording
+                    && !event.is_held
+                    && !event.keystroke.modifiers.modified()
+                    && event.keystroke.key == "escape"
+                {
+                    this.cancel_recording(cx);
+                    this.focus_handle.focus(window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
             }))
             .on_scroll(cx.listener(|this, event, window, cx| {
                 this.handle_scroll(event, window, cx);
             }))
             .child(controls)
             .when_some(error_text, |this, message| {
-                this.child(div().text_xs().text_color(danger_fg).child(message))
+                this.child(
+                    div()
+                        .id((self.id.clone(), "error"))
+                        .role(Role::Alert)
+                        .aria_label(message.clone())
+                        .text_xs()
+                        .text_color(danger_fg)
+                        .child(message),
+                )
             })
     }
 }

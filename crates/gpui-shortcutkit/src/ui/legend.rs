@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Context, ElementId, Entity, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder as _, px,
+    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, accesskit::Orientation, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, h_flex, v_flex};
@@ -496,6 +496,10 @@ impl KeyBindingsLegendView {
             .label_color
             .unwrap_or(cx.theme().muted_foreground);
 
+        let shortcut_text: Option<String> = entry
+            .effective_shortcuts
+            .first()
+            .map(|primary| primary.display_string(self.platform));
         let shortcut_el = match entry.effective_shortcuts.first() {
             Some(primary) => self.render_shortcut(primary, shortcut_font_size, shortcut_color, cx),
             None => div().into_any_element(),
@@ -503,10 +507,18 @@ impl KeyBindingsLegendView {
         let label_text: SharedString = resolved_entry_label(entry, self.label.as_deref())
             .into_owned()
             .into();
-        let tooltip_text: Option<SharedString> = entry
+        let accessible_label: SharedString = match &shortcut_text {
+            Some(shortcut) => format!("{label_text}: {shortcut}").into(),
+            None => label_text.clone(),
+        };
+        let description_text: Option<SharedString> = entry
             .description
             .as_ref()
             .filter(|desc| !desc.trim().is_empty())
+            .cloned()
+            .map(SharedString::from);
+        let tooltip_text: Option<SharedString> = description_text
+            .as_ref()
             .map(|desc| SharedString::from(format!("{label_text} — {desc}")));
 
         let entity_id = cx.entity_id();
@@ -522,7 +534,14 @@ impl KeyBindingsLegendView {
                 .whitespace_nowrap()
                 .truncate()
                 .child(label_text);
-            let mut row = h_flex().id(cell_id).items_center().gap(px(6.0));
+            let mut row = h_flex()
+                .id(cell_id)
+                .role(Role::ListItem)
+                .aria_label(accessible_label)
+                .when_some(shortcut_text, |el, shortcut| el.aria_keyshortcuts(shortcut))
+                .when_some(description_text, |el, desc| el.aria_description(desc))
+                .items_center()
+                .gap(px(6.0));
             row = match self.options.entry_layout {
                 LegendEntryLayout::ShortcutLeading => row.child(shortcut_slot).child(label_slot),
                 LegendEntryLayout::LabelLeading => row.child(label_slot).child(shortcut_slot),
@@ -554,6 +573,10 @@ impl KeyBindingsLegendView {
 
         let mut row = h_flex()
             .id(cell_id)
+            .role(Role::ListItem)
+            .aria_label(accessible_label)
+            .when_some(shortcut_text, |el, shortcut| el.aria_keyshortcuts(shortcut))
+            .when_some(description_text, |el, desc| el.aria_description(desc))
             .items_center()
             .gap(px(m.gutter))
             .min_w_0();
@@ -569,8 +592,13 @@ impl KeyBindingsLegendView {
 
     fn render_content(&self, bindings: &KeyBindings, cx: &Context<Self>) -> AnyElement {
         let m = self.options.size.metrics();
+        let entity_id = cx.entity_id();
         if self.options.compact {
             let mut strip = div()
+                .id(("shortcutkit-legend-list", entity_id))
+                .role(Role::List)
+                .aria_label("Keyboard shortcuts")
+                .aria_orientation(Orientation::Horizontal)
                 .w_full()
                 .flex()
                 .flex_row()
@@ -603,12 +631,26 @@ impl KeyBindingsLegendView {
         let mut sections = v_flex().w_full().gap(px(m.section_spacing));
         let mut cell_idx = 0usize;
 
-        for group in &bindings.groups {
+        for (group_idx, group) in bindings.groups.iter().enumerate() {
+            let header_id = ElementId::Name(SharedString::from(format!(
+                "shortcutkit-legend-header-{entity_id:?}-{group_idx}"
+            )));
+            let list_id = ElementId::Name(SharedString::from(format!(
+                "shortcutkit-legend-list-{entity_id:?}-{group_idx}"
+            )));
+            let group_id = ElementId::Name(SharedString::from(format!(
+                "shortcutkit-legend-group-{entity_id:?}-{group_idx}"
+            )));
+            let group_label: SharedString = group.display_name.clone().into();
             let header = v_flex()
                 .w_full()
                 .gap(px(3.0))
                 .child(
                     div()
+                        .id(header_id)
+                        .role(Role::Heading)
+                        .aria_level(3)
+                        .aria_label(group_label.clone())
                         .text_size(px(header_font_size))
                         .text_color(header_color)
                         .child(group.display_name.to_uppercase()),
@@ -619,7 +661,12 @@ impl KeyBindingsLegendView {
 
             let body: AnyElement = match self.options.columns {
                 LegendColumns::Single => {
-                    let mut col = v_flex().w_full().gap(px(m.row_spacing));
+                    let mut col = v_flex()
+                        .id(list_id)
+                        .role(Role::List)
+                        .aria_label(group_label.clone())
+                        .w_full()
+                        .gap(px(m.row_spacing));
                     for entry in &group.entries {
                         col = col.child(self.render_entry_cell(entry, false, cell_idx, cx));
                         cell_idx += 1;
@@ -629,6 +676,9 @@ impl KeyBindingsLegendView {
                 LegendColumns::Fixed(count) => {
                     let cols = count.clamp(1, u16::MAX as usize) as u16;
                     let mut grid = div()
+                        .id(list_id)
+                        .role(Role::List)
+                        .aria_label(group_label.clone())
                         .w_full()
                         .grid()
                         .grid_cols(cols)
@@ -643,6 +693,9 @@ impl KeyBindingsLegendView {
                 LegendColumns::Auto { min_width } => {
                     let target_w = min_width.max(min_cell_w);
                     let mut flow = div()
+                        .id(list_id)
+                        .role(Role::List)
+                        .aria_label(group_label.clone())
                         .w_full()
                         .flex()
                         .flex_row()
@@ -663,6 +716,9 @@ impl KeyBindingsLegendView {
 
             sections = sections.child(
                 v_flex()
+                    .id(group_id)
+                    .role(Role::Group)
+                    .aria_label(group_label)
                     .w_full()
                     .gap(px(m.header_to_rows))
                     .child(header)
@@ -683,6 +739,8 @@ impl Render for KeyBindingsLegendView {
         match self.style {
             LegendStyle::Panel => div()
                 .id(("shortcutkit-legend-panel", entity_id))
+                .role(Role::Region)
+                .aria_label("Keyboard shortcuts")
                 .p_2()
                 .rounded_md()
                 .border_1()
@@ -693,6 +751,8 @@ impl Render for KeyBindingsLegendView {
                 .into_any_element(),
             LegendStyle::Sheet => div()
                 .id(("shortcutkit-legend-sheet", entity_id))
+                .role(Role::Region)
+                .aria_label("Keyboard shortcuts")
                 .size_full()
                 .overflow_y_scroll()
                 .p_4()
@@ -700,6 +760,8 @@ impl Render for KeyBindingsLegendView {
                 .into_any_element(),
             LegendStyle::Embedded => div()
                 .id(("shortcutkit-legend-embedded", entity_id))
+                .role(Role::Region)
+                .aria_label("Keyboard shortcuts")
                 .w_full()
                 .child(content)
                 .into_any_element(),

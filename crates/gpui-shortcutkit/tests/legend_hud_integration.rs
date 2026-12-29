@@ -1,5 +1,7 @@
 #![cfg(feature = "ui")]
 
+mod common;
+
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
@@ -558,4 +560,141 @@ fn legend_view_updates_live_on_rebinding_and_activation(cx: &mut TestAppContext)
     assert_eq!(canvas_bindings.groups.len(), 1);
     assert_eq!(canvas_bindings.groups[0].context_id, "canvas");
     assert_eq!(canvas_bindings.groups[0].entries.len(), 1);
+}
+
+#[gpui::test]
+fn legend_exposes_accesskit_action_shortcut_pairs_without_tab_stops(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let registry = cx.update(build_registry);
+    let reg_for_view = registry.clone();
+    let legend_slot: Rc<std::cell::RefCell<Option<Entity<KeyBindingsLegendView>>>> =
+        Rc::new(std::cell::RefCell::new(None));
+    let legend_slot_for_view = Rc::clone(&legend_slot);
+
+    let win = cx.add_window(move |window, cx| {
+        let legend = cx.new(|cx| {
+            KeyBindingsLegendView::live(
+                reg_for_view,
+                LegendStyle::Panel,
+                None,
+                LegendOptions::default()
+                    .with_size(LegendSize::Medium)
+                    .with_columns(LegendColumns::Fixed(2))
+                    .with_shortcut_style(LegendShortcutStyle::Compact),
+                cx,
+            )
+            .with_platform(Platform::MacOs)
+            .with_label(|entry| (entry.action_id == "save").then(|| "Save File".to_string()))
+        });
+        *legend_slot_for_view.borrow_mut() = Some(legend.clone());
+        Root::new(legend, window, cx)
+    });
+    cx.run_until_parked();
+
+    let legend = legend_slot.borrow().clone().unwrap();
+    let win_id = win.window_id();
+    let _guard = registry
+        .update(cx, |reg, cx| reg.activate_context(win_id, "app", cx))
+        .unwrap();
+    cx.run_until_parked();
+
+    let mut vcx = gpui::VisualTestContext::from_window(win.into(), cx);
+    vcx.simulate_accessibility_activation();
+
+    let capture_tree = |vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let json = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a11y tree captured");
+        common::A11yTree::parse(&json)
+    };
+
+    let tree = capture_tree(&mut vcx);
+    assert_eq!(tree.tab_stop_count, 0);
+    assert!(
+        tree.find_by_role_and_label("Region", "Keyboard shortcuts")
+            .is_some()
+    );
+    assert!(tree.find_by_role_and_label("Group", "App").is_some());
+    let heading = tree
+        .find_by_role_and_label("Heading", "App")
+        .expect("group heading");
+    assert_eq!(heading.level, Some(3));
+    assert!(tree.find_by_role_and_label("List", "App").is_some());
+
+    let save_item = tree
+        .find_by_role_and_label("ListItem", "Save File: ⌘S")
+        .expect("save legend item");
+    assert_eq!(save_item.keyboard_shortcut.as_deref(), Some("⌘S"));
+    assert_eq!(
+        save_item.description.as_deref(),
+        Some("Write changes to disk")
+    );
+    let export_item = tree
+        .find_by_role_and_label("ListItem", "Export PDF: ⇧⌘E")
+        .expect("export legend item");
+    assert_eq!(export_item.keyboard_shortcut.as_deref(), Some("⇧⌘E"));
+
+    // Live rebinding updates the AccessKit entry label and keyboard_shortcut.
+    let save = ActionRef::new("app", "save");
+    registry
+        .update(&mut vcx, |reg, cx| {
+            reg.set_shortcuts(&save, vec![sc("opt+cmd+s")], cx)
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    let after_rebind = capture_tree(&mut vcx);
+    assert_eq!(after_rebind.tab_stop_count, 0);
+    let rebound_item = after_rebind
+        .find_by_role_and_label("ListItem", "Save File: ⌥⌘S")
+        .expect("rebound legend item");
+    assert_eq!(rebound_item.keyboard_shortcut.as_deref(), Some("⌥⌘S"));
+
+    // Compact embedded strip exposes horizontal List with passive ListItems and zero tab stops.
+    legend.update(&mut vcx, |view, cx| {
+        view.set_style(LegendStyle::Embedded, cx);
+        view.set_options(
+            LegendOptions::default()
+                .with_compact(true)
+                .with_shortcut_style(LegendShortcutStyle::Text),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    let compact_tree = capture_tree(&mut vcx);
+    assert_eq!(compact_tree.tab_stop_count, 0);
+    let list = compact_tree
+        .find_by_role_and_label("List", "Keyboard shortcuts")
+        .expect("compact list");
+    assert_eq!(list.orientation.as_deref(), Some("Horizontal"));
+    assert!(
+        compact_tree
+            .find_by_role_and_label("ListItem", "Save File: ⌥⌘S")
+            .is_some()
+    );
+    assert!(
+        compact_tree
+            .find_by_role_and_label("ListItem", "Export PDF: ⇧⌘E")
+            .is_some()
+    );
+
+    // Auto column layout also preserves passive ListItems and zero tab stops.
+    legend.update(&mut vcx, |view, cx| {
+        view.set_style(LegendStyle::Sheet, cx);
+        view.set_options(
+            LegendOptions::default()
+                .with_columns(LegendColumns::Auto { min_width: 140.0 })
+                .with_compact(false),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    let auto_tree = capture_tree(&mut vcx);
+    assert_eq!(auto_tree.tab_stop_count, 0);
+    assert!(auto_tree.find_by_role_and_label("List", "App").is_some());
+    assert!(
+        auto_tree
+            .find_by_role_and_label("ListItem", "Save File: ⌥⌘S")
+            .is_some()
+    );
 }

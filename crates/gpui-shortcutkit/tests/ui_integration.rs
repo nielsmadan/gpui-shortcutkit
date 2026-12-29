@@ -1,5 +1,7 @@
 #![cfg(feature = "ui")]
 
+mod common;
+
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -7,8 +9,8 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ParentElement, Render, Styled, TestAppContext,
-    VisualTestContext, Window, div,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ParentElement, Render, Role,
+    StatefulInteractiveElement, Styled, TestAppContext, VisualTestContext, Window, div,
 };
 use gpui_component::Root;
 use gpui_component::WindowExt as _;
@@ -749,5 +751,556 @@ fn shortcut_row_propagates_platform_to_recorders(cx: &mut TestAppContext) {
     assert_eq!(
         alt.read_with(&vcx, |r, _| r.target_platform()),
         Platform::Windows
+    );
+}
+
+#[gpui::test]
+fn recorder_accesskit_states_and_keyboard_operation_for_recording_chord_and_cancel(
+    cx: &mut TestAppContext,
+) {
+    let palette_ref = ActionRef::new("canvas", "palette");
+    let palette_for_view = palette_ref.clone();
+    let (window_handle, registry, row, _) =
+        open_in_root(cx, build_registry, move |registry, window, cx| {
+            ShortcutRowView::new(
+                registry,
+                palette_for_view,
+                KeyBindingsStyle::Regular,
+                window,
+                cx,
+            )
+            .platform(Platform::MacOs, cx)
+        });
+    let window_id = window_handle.window_id();
+    let primary = row.read_with(cx, |r, _| r.primary_recorder().clone());
+    let mut vcx = VisualTestContext::from_window(window_handle.into(), cx);
+    vcx.simulate_accessibility_activation();
+
+    let capture_tree = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let json = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a11y tree captured");
+        common::A11yTree::parse(&json)
+    };
+
+    // Initial idle state exposes named recorder groups and button triggers.
+    let idle = capture_tree(&mut vcx);
+    assert!(
+        idle.find_by_role_and_label("Group", "Open Palette primary shortcut")
+            .is_some()
+    );
+    let primary_btn = idle
+        .find_by_role_and_label("Button", "Open Palette primary shortcut: ⌘K")
+        .expect("primary recorder button");
+    assert!(primary_btn.actions.iter().any(|a| a == "Click"));
+    assert!(primary_btn.actions.iter().any(|a| a == "Focus"));
+    assert!(
+        idle.find_by_role_and_label("Button", "Open Palette alternate shortcut: Add alt…")
+            .is_some()
+    );
+
+    // Keyboard focus reaches the primary recorder trigger and moves both forward and backward when idle.
+    vcx.update(|window, cx| window.focus_next(cx));
+    let focused_idle = capture_tree(&mut vcx);
+    let focused = focused_idle.focused_node().expect("focused node");
+    assert_eq!(focused.role, "Button");
+    assert_eq!(
+        focused.label.as_deref(),
+        Some("Open Palette primary shortcut: ⌘K")
+    );
+    vcx.simulate_keystrokes("tab");
+    let on_alt = capture_tree(&mut vcx);
+    assert_eq!(
+        on_alt.focused_node().and_then(|n| n.label.as_deref()),
+        Some("Open Palette alternate shortcut: Add alt…")
+    );
+    vcx.simulate_keystrokes("shift-tab");
+    let back_on_primary = capture_tree(&mut vcx);
+    assert_eq!(
+        back_on_primary
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette primary shortcut: ⌘K")
+    );
+
+    // Space activates recording via keyboard; chord and cancel buttons appear with useful names.
+    vcx.simulate_keystrokes("space");
+    assert!(primary.read_with(&vcx, |r, _| r.is_recording()));
+    assert!(registry.read_with(&vcx, |r, _| r.is_window_suppressed(window_id)));
+
+    let recording = capture_tree(&mut vcx);
+    let rec_focus = recording.focused_node().expect("focused trigger");
+    assert_eq!(
+        rec_focus.label.as_deref(),
+        Some("Open Palette primary shortcut: recording, press shortcut")
+    );
+    let chord_btn = recording
+        .find_by_role_and_label("Button", "2-step chord mode")
+        .expect("chord toggle button");
+    assert_eq!(chord_btn.toggled.as_deref(), Some("False"));
+    assert!(
+        recording
+            .find_by_role_and_label("Button", "Cancel recording")
+            .is_some()
+    );
+
+    // Bare Tab and Shift+Tab remain recordable while actively capturing on the trigger.
+    vcx.simulate_keystrokes("tab");
+    let after_tab_capture = capture_tree(&mut vcx);
+    assert!(!primary.read_with(&vcx, |r, _| r.is_recording()));
+    assert_eq!(
+        registry.read_with(&vcx, |r, _| r.shortcuts_for(&palette_ref)),
+        vec![sc("tab")]
+    );
+    assert_eq!(
+        after_tab_capture
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette primary shortcut: ⇥")
+    );
+
+    vcx.simulate_keystrokes("enter");
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("shift-tab");
+    let after_shift_tab_capture = capture_tree(&mut vcx);
+    assert!(!primary.read_with(&vcx, |r, _| r.is_recording()));
+    assert_eq!(
+        registry.read_with(&vcx, |r, _| r.shortcuts_for(&palette_ref)),
+        vec![sc("shift+tab")]
+    );
+    assert_eq!(
+        after_shift_tab_capture
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette primary shortcut: ⇧⇥")
+    );
+
+    // Shift+Enter from idle starts 2-step chord recording via keyboard and captures a Tab-prefixed chord.
+    vcx.simulate_keystrokes("shift-enter");
+    assert!(primary.read_with(&vcx, |r, _| r.is_recording() && r.is_chord_mode()));
+    let chord_ready = capture_tree(&mut vcx);
+    assert_eq!(
+        chord_ready.focused_node().and_then(|n| n.label.as_deref()),
+        Some("Open Palette primary shortcut: recording 2-step chord, press step 1 of 2")
+    );
+    let chord_btn_on = chord_ready
+        .find_by_role_and_label("Button", "2-step chord mode")
+        .expect("toggled chord button");
+    assert_eq!(chord_btn_on.toggled.as_deref(), Some("True"));
+
+    vcx.simulate_keystrokes("tab");
+    let after_step1 = capture_tree(&mut vcx);
+    assert!(primary.read_with(&vcx, |r, _| r.is_recording() && r.pending_step().is_some()));
+    assert_eq!(
+        after_step1.focused_node().and_then(|n| n.label.as_deref()),
+        Some("Open Palette primary shortcut: recording 2-step chord, ⇥ pressed, press step 2")
+    );
+    vcx.simulate_keystrokes("cmd-r");
+    let _ = capture_tree(&mut vcx);
+    assert!(!primary.read_with(&vcx, |r, _| r.is_recording()));
+    assert_eq!(
+        registry.read_with(&vcx, |r, _| r.shortcuts_for(&palette_ref)),
+        vec![sc("tab, cmd+r")]
+    );
+
+    // Focusing child recording controls (chord toggle / cancel) allows Space/Enter/Escape/Tab operation.
+    let enter = Keystroke::parse("enter").unwrap();
+    let space = Keystroke::parse("space").unwrap();
+    vcx.simulate_keystrokes("enter");
+    let _ = capture_tree(&mut vcx);
+    vcx.update(|window, cx| window.focus_next(cx));
+    let on_chord = capture_tree(&mut vcx);
+    assert!(primary.read_with(&vcx, |r, _| r.is_recording()));
+    assert_eq!(
+        on_chord.focused_node().and_then(|n| n.label.as_deref()),
+        Some("2-step chord mode")
+    );
+    vcx.simulate_event(KeyDownEvent {
+        keystroke: space.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    vcx.simulate_event(KeyUpEvent { keystroke: space });
+    vcx.run_until_parked();
+    assert!(primary.read_with(&vcx, |r, _| r.is_recording() && r.is_chord_mode()));
+    let _ = capture_tree(&mut vcx);
+
+    // Move focus to Cancel button and activate via Enter; recording cancels and focus returns to trigger.
+    vcx.update(|window, cx| window.focus_next(cx)); // chord
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("tab"); // cancel
+    let on_cancel = capture_tree(&mut vcx);
+    assert!(primary.read_with(&vcx, |r, _| r.is_recording()));
+    assert_eq!(
+        on_cancel.focused_node().and_then(|n| n.label.as_deref()),
+        Some("Cancel recording")
+    );
+    vcx.simulate_event(KeyDownEvent {
+        keystroke: enter.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    vcx.simulate_event(KeyUpEvent {
+        keystroke: enter.clone(),
+    });
+    vcx.run_until_parked();
+    assert!(!primary.read_with(&vcx, |r, _| r.is_recording()));
+    assert!(!registry.read_with(&vcx, |r, _| r.is_window_suppressed(window_id)));
+    let after_cancel = capture_tree(&mut vcx);
+    assert_eq!(
+        after_cancel.focused_node().and_then(|n| n.label.as_deref()),
+        Some("Open Palette primary shortcut: ⇥ ⌘R")
+    );
+
+    // Escape while focused on a child recording control also cancels and restores focus to trigger.
+    vcx.simulate_keystrokes("enter");
+    let _ = capture_tree(&mut vcx);
+    vcx.update(|window, cx| window.focus_next(cx));
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("escape");
+    let after_child_escape = capture_tree(&mut vcx);
+    assert!(!primary.read_with(&vcx, |r, _| r.is_recording()));
+    assert_eq!(
+        after_child_escape
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette primary shortcut: ⇥ ⌘R")
+    );
+
+    // Tabbing past the cancel button leaves the recorder group and cancels recording cleanly.
+    vcx.simulate_keystrokes("enter");
+    let _ = capture_tree(&mut vcx);
+    vcx.update(|window, cx| window.focus_next(cx)); // chord
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("tab"); // cancel
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("tab"); // alternate recorder trigger
+    let after_tab_out = capture_tree(&mut vcx);
+    assert!(!primary.read_with(&vcx, |r, _| r.is_recording()));
+    assert!(!registry.read_with(&vcx, |r, _| r.is_window_suppressed(window_id)));
+    assert_eq!(
+        after_tab_out
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette alternate shortcut: Add alt…")
+    );
+    vcx.simulate_keystrokes("shift-tab"); // back to primary trigger
+    let _ = capture_tree(&mut vcx);
+
+    // Tabbing to Reset and activating via Enter restores default binding and focus.
+    vcx.simulate_keystrokes("tab"); // alt recorder
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("tab"); // reset button
+    let on_reset = capture_tree(&mut vcx);
+    assert_eq!(
+        on_reset.focused_node().and_then(|n| n.label.as_deref()),
+        Some("Reset Open Palette to default binding")
+    );
+    vcx.simulate_event(KeyDownEvent {
+        keystroke: enter.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    vcx.simulate_event(KeyUpEvent { keystroke: enter });
+    vcx.run_until_parked();
+    let after_reset = capture_tree(&mut vcx);
+    assert_eq!(
+        registry.read_with(&vcx, |r, _| r.shortcuts_for(&palette_ref)),
+        vec![sc("cmd+k")]
+    );
+    assert_eq!(
+        after_reset.focused_node().and_then(|n| n.label.as_deref()),
+        Some("Open Palette primary shortcut: ⌘K")
+    );
+}
+
+#[gpui::test]
+fn recorder_escape_inside_dialog_cancels_recording_without_closing_dialog(cx: &mut TestAppContext) {
+    let (window_handle, registry, _view, _) = open_in_root(cx, build_registry, |_, _, _| EmptyView);
+    let mut vcx = VisualTestContext::from_window(window_handle.into(), cx);
+
+    let recorder = window_handle
+        .update(&mut vcx, |_, window, cx| {
+            let rec = cx.new(|cx| {
+                ScopedShortcutRecorder::new(
+                    "dialog-rec",
+                    registry.clone(),
+                    ScopePolicy::Local,
+                    ShortcutKind::Discrete,
+                    Some(sc("cmd+k")),
+                    window,
+                    cx,
+                )
+                .platform(Platform::MacOs)
+            });
+            let rec_for_dialog = rec.clone();
+            window.open_dialog(cx, move |dialog, _, _| dialog.child(rec_for_dialog.clone()));
+            rec
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    window_handle
+        .update(&mut vcx, |_, window, cx| {
+            recorder.update(cx, |rec, cx| rec.start_recording(window, cx));
+        })
+        .unwrap();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Escape from trigger cancels recording without closing the enclosing dialog.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!recorder.read_with(&vcx, |r, _| r.is_recording()));
+    assert!(
+        window_handle
+            .update(&mut vcx, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    );
+
+    // Escape from focused child chord button also cancels recording without closing the dialog.
+    window_handle
+        .update(&mut vcx, |_, window, cx| {
+            recorder.update(cx, |rec, cx| rec.start_recording(window, cx));
+        })
+        .unwrap();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.update(|window, cx| window.focus_next(cx));
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!recorder.read_with(&vcx, |r, _| r.is_recording()));
+    assert!(
+        window_handle
+            .update(&mut vcx, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    );
+}
+
+#[gpui::test]
+fn recorder_end_to_end_keyboard_journey_inside_dialog_without_injected_focus(
+    cx: &mut TestAppContext,
+) {
+    let (window_handle, registry, _view, _) = open_in_root(cx, build_registry, |_, _, _| EmptyView);
+    let mut vcx = VisualTestContext::from_window(window_handle.into(), cx);
+    vcx.simulate_accessibility_activation();
+
+    let (before_focus, recorder) = window_handle
+        .update(&mut vcx, |_, window, cx| {
+            let before_focus = cx.focus_handle().tab_stop(true).tab_index(0);
+            let rec = cx.new(|cx| {
+                ScopedShortcutRecorder::new(
+                    "dialog-e2e-rec",
+                    registry.clone(),
+                    ScopePolicy::Local,
+                    ShortcutKind::Discrete,
+                    Some(sc("cmd+k")),
+                    window,
+                    cx,
+                )
+                .accessibility_label("Open Palette shortcut")
+                .platform(Platform::MacOs)
+            });
+            let before_for_dialog = before_focus.clone();
+            let rec_for_dialog = rec.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog.child(
+                    gpui_component::v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("before-rec")
+                                .role(Role::Button)
+                                .aria_label("Before recorder")
+                                .track_focus(&before_for_dialog)
+                                .child("Before recorder"),
+                        )
+                        .child(rec_for_dialog.clone())
+                        .child(
+                            gpui_component::button::Button::new("after-rec")
+                                .label("After recorder"),
+                        ),
+                )
+            });
+            (before_focus, rec)
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Fixture setup: place initial focus on the preceding control.
+    window_handle
+        .update(&mut vcx, |_, window, cx| {
+            before_focus.focus(window, cx);
+        })
+        .unwrap();
+
+    let capture_tree = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let json = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a11y tree captured");
+        common::A11yTree::parse(&json)
+    };
+
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Before recorder")
+    );
+
+    // Pure keyboard user sequence: Tab to trigger, Enter + Escape (dialog stays open).
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette shortcut: ⌘K")
+    );
+    vcx.simulate_keystrokes("enter");
+    assert!(recorder.read_with(&vcx, |r, _| r.is_recording()));
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!recorder.read_with(&vcx, |r, _| r.is_recording()));
+    assert!(
+        window_handle
+            .update(&mut vcx, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    );
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette shortcut: ⌘K")
+    );
+
+    // Capture bare Tab, then Shift+Tab.
+    vcx.simulate_keystrokes("enter");
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(
+        recorder.read_with(&vcx, |r, _| r.shortcut().cloned()),
+        Some(sc("tab"))
+    );
+    let _ = capture_tree(&mut vcx);
+
+    vcx.simulate_keystrokes("enter");
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        recorder.read_with(&vcx, |r, _| r.shortcut().cloned()),
+        Some(sc("shift+tab"))
+    );
+    let _ = capture_tree(&mut vcx);
+
+    // Shift+Enter starts chord mode; Escape cancels without dismissing dialog.
+    vcx.simulate_keystrokes("shift-enter");
+    assert!(recorder.read_with(&vcx, |r, _| r.is_recording() && r.is_chord_mode()));
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(!recorder.read_with(&vcx, |r, _| r.is_recording()));
+    assert!(
+        window_handle
+            .update(&mut vcx, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    );
+    let _ = capture_tree(&mut vcx);
+
+    // Shift+Enter captures a Tab-prefixed 2-step chord.
+    vcx.simulate_keystrokes("shift-enter");
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("tab");
+    let _ = capture_tree(&mut vcx);
+    vcx.simulate_keystrokes("cmd-r");
+    assert_eq!(
+        recorder.read_with(&vcx, |r, _| r.shortcut().cloned()),
+        Some(sc("tab, cmd+r"))
+    );
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette shortcut: ⇥ ⌘R")
+    );
+
+    // Onward Tab to following control, then Shift+Tab back to trigger and preceding control.
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("After recorder")
+    );
+    vcx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette shortcut: ⇥ ⌘R")
+    );
+    vcx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Before recorder")
+    );
+    assert!(
+        window_handle
+            .update(&mut vcx, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap()
+    );
+}
+
+#[gpui::test]
+fn global_recorder_exposes_validation_error_alert_in_accesskit_tree(cx: &mut TestAppContext) {
+    let (window_handle, _registry, recorder, _) =
+        open_in_root(cx, build_registry, |registry, window, cx| {
+            ScopedShortcutRecorder::new(
+                "global-a11y-rec",
+                registry,
+                ScopePolicy::Global,
+                ShortcutKind::Discrete,
+                Some(sc("ctrl+opt+space")),
+                window,
+                cx,
+            )
+            .accessibility_label("Summon App shortcut")
+            .platform(Platform::MacOs)
+        });
+    let mut vcx = VisualTestContext::from_window(window_handle.into(), cx);
+    vcx.simulate_accessibility_activation();
+
+    window_handle
+        .update(&mut vcx, |_, window, cx| {
+            recorder.update(cx, |rec, cx| rec.start_recording(window, cx));
+        })
+        .unwrap();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    vcx.simulate_keystrokes("fn-k");
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let json = vcx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("a11y tree captured");
+    let tree = common::A11yTree::parse(&json);
+    let alerts = tree.nodes_with_role("Alert");
+    assert_eq!(alerts.len(), 1);
+    assert!(
+        alerts[0]
+            .label
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Fn"))
+    );
+    let focused = tree.focused_node().expect("focused trigger");
+    assert!(
+        focused
+            .description
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Fn"))
     );
 }

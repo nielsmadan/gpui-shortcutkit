@@ -1,5 +1,7 @@
 #![cfg(feature = "commands")]
 
+mod common;
+
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -1065,4 +1067,165 @@ fn panel_preserves_local_target_window_and_executes_against_it(cx: &mut TestAppC
     assert!(executed);
     assert_eq!(executed_window_id.get(), Some(main_window_id));
     assert_eq!(panel.state(), CommandPalettePanelState::Closed);
+}
+
+#[gpui::test]
+fn palette_exposes_accesskit_roles_names_shortcuts_and_selection_on_keyboard_navigation(
+    cx: &mut TestAppContext,
+) {
+    let (window_handle, registry, palette) = setup_window_and_palette(cx);
+    let custom_fired = Rc::new(Cell::new(0usize));
+    let custom_cb = Rc::clone(&custom_fired);
+    palette.update(cx, |p, cx| {
+        p.add_commands(
+            "a11y.custom",
+            vec![Command {
+                id: CommandId::Custom {
+                    source_id: "a11y.custom".to_string(),
+                    command_id: "zoom".to_string(),
+                },
+                display_name: "Zoom to Fit".to_string(),
+                subtitle: Some("Fit canvas in viewport".to_string()),
+                keywords: vec![],
+                shortcut: None,
+                execute: GpuiCommandAction::custom(move |_, _| {
+                    custom_cb.set(custom_cb.get() + 1);
+                }),
+            }],
+            cx,
+        )
+        .unwrap();
+    });
+    let alpha_fired = Rc::new(Cell::new(0usize));
+    let alpha_cb = Rc::clone(&alpha_fired);
+    registry.update(cx, |reg, _| {
+        reg.register_action_handler("app", AppAction::Alpha, move |_, _, _| {
+            alpha_cb.set(alpha_cb.get() + 1);
+        });
+    });
+
+    let mut vcx = VisualTestContext::from_window(window_handle.into(), cx);
+    vcx.simulate_accessibility_activation();
+
+    let view = window_handle
+        .update(&mut vcx, |_, window, cx| {
+            open_command_palette_sheet(
+                palette,
+                CommandPaletteAppearance::default(),
+                window,
+                cx,
+                |_, _| {},
+            )
+        })
+        .unwrap();
+    view.update(&mut vcx, |v, cx| {
+        v.set_platform(gpui_shortcutkit::shortcut::Platform::MacOs, cx);
+    });
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let capture_tree = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let json = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a11y tree captured");
+        common::A11yTree::parse(&json)
+    };
+
+    let tree = capture_tree(&mut vcx);
+    assert!(
+        tree.find_by_role_and_label("Region", "Command palette")
+            .is_some()
+    );
+    assert!(
+        tree.find_by_role_and_label("ListBox", "Command results")
+            .is_some()
+    );
+    let focused = tree.focused_node().expect("focused node");
+    assert_eq!(focused.role, "SearchInput");
+    assert_eq!(focused.label.as_deref(), Some("Search commands"));
+
+    let mut options = tree.nodes_with_role("ListBoxOption");
+    options.sort_by_key(|n| n.position_in_set.unwrap_or(0));
+    assert_eq!(options.len(), 3);
+    assert_eq!(options[0].label.as_deref(), Some("New Document"));
+    assert_eq!(options[0].keyboard_shortcut.as_deref(), Some("⌘N"));
+    assert_eq!(options[0].selected, Some(true));
+    assert_eq!(options[0].position_in_set, Some(1));
+    assert_eq!(options[0].size_of_set, Some(3));
+    assert!(options[0].actions.iter().any(|a| a == "Click"));
+
+    assert_eq!(options[1].label.as_deref(), Some("Alpha Action"));
+    assert_eq!(options[1].keyboard_shortcut.as_deref(), Some("A"));
+    assert_eq!(options[1].selected, Some(false));
+    assert_eq!(options[1].position_in_set, Some(2));
+
+    assert_eq!(options[2].label.as_deref(), Some("Zoom to Fit"));
+    assert_eq!(
+        options[2].description.as_deref(),
+        Some("Fit canvas in viewport")
+    );
+    assert_eq!(options[2].selected, Some(false));
+    assert_eq!(options[2].position_in_set, Some(3));
+
+    // Arrow and ctrl-j/ctrl-k navigation update aria_selected while keeping focus on SearchInput.
+    vcx.simulate_keystrokes("down");
+    let after_down = capture_tree(&mut vcx);
+    let focused_after_down = after_down.focused_node().expect("focused node");
+    assert_eq!(focused_after_down.role, "SearchInput");
+    let alpha = after_down
+        .find_by_role_and_label("ListBoxOption", "Alpha Action")
+        .expect("Alpha Action option");
+    let new_doc = after_down
+        .find_by_role_and_label("ListBoxOption", "New Document")
+        .expect("New Document option");
+    assert_eq!(alpha.selected, Some(true));
+    assert_eq!(new_doc.selected, Some(false));
+
+    vcx.simulate_keystrokes("ctrl-j");
+    let after_ctrl_j = capture_tree(&mut vcx);
+    assert_eq!(
+        after_ctrl_j
+            .find_by_role_and_label("ListBoxOption", "Zoom to Fit")
+            .and_then(|n| n.selected),
+        Some(true)
+    );
+    vcx.simulate_keystrokes("up");
+    let after_up = capture_tree(&mut vcx);
+    assert_eq!(
+        after_up
+            .find_by_role_and_label("ListBoxOption", "Alpha Action")
+            .and_then(|n| n.selected),
+        Some(true)
+    );
+    vcx.simulate_keystrokes("ctrl-k");
+    let after_ctrl_k = capture_tree(&mut vcx);
+    assert_eq!(
+        after_ctrl_k
+            .find_by_role_and_label("ListBoxOption", "New Document")
+            .and_then(|n| n.selected),
+        Some(true)
+    );
+
+    // Typing a non-matching query exposes the Status empty state outside any ListBox.
+    vcx.simulate_keystrokes("z z z");
+    vcx.run_until_parked();
+    let after_empty = capture_tree(&mut vcx);
+    assert_eq!(after_empty.nodes_with_role("ListBox").len(), 0);
+    assert_eq!(after_empty.nodes_with_role("ListBoxOption").len(), 0);
+    assert!(
+        after_empty
+            .find_by_role_and_label("Status", "No matching commands")
+            .is_some()
+    );
+
+    // First Escape clears the query and restores options; down + Enter executes Alpha Action.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let after_clear = capture_tree(&mut vcx);
+    assert_eq!(after_clear.nodes_with_role("ListBoxOption").len(), 3);
+    vcx.simulate_keystrokes("down");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(alpha_fired.get(), 1);
+    assert_eq!(custom_fired.get(), 0);
 }
