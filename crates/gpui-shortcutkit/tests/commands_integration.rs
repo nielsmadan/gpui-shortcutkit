@@ -1150,14 +1150,14 @@ fn palette_exposes_accesskit_roles_names_shortcuts_and_selection_on_keyboard_nav
     assert_eq!(options[0].label.as_deref(), Some("New Document"));
     assert_eq!(options[0].keyboard_shortcut.as_deref(), Some("⌘N"));
     assert_eq!(options[0].selected, Some(true));
-    assert_eq!(options[0].position_in_set, Some(1));
+    assert_eq!(options[0].position_in_set, Some(0));
     assert_eq!(options[0].size_of_set, Some(3));
     assert!(options[0].actions.iter().any(|a| a == "Click"));
 
     assert_eq!(options[1].label.as_deref(), Some("Alpha Action"));
     assert_eq!(options[1].keyboard_shortcut.as_deref(), Some("A"));
     assert_eq!(options[1].selected, Some(false));
-    assert_eq!(options[1].position_in_set, Some(2));
+    assert_eq!(options[1].position_in_set, Some(1));
 
     assert_eq!(options[2].label.as_deref(), Some("Zoom to Fit"));
     assert_eq!(
@@ -1165,7 +1165,7 @@ fn palette_exposes_accesskit_roles_names_shortcuts_and_selection_on_keyboard_nav
         Some("Fit canvas in viewport")
     );
     assert_eq!(options[2].selected, Some(false));
-    assert_eq!(options[2].position_in_set, Some(3));
+    assert_eq!(options[2].position_in_set, Some(2));
 
     // Arrow and ctrl-j/ctrl-k navigation update aria_selected while keeping focus on SearchInput.
     vcx.simulate_keystrokes("down");

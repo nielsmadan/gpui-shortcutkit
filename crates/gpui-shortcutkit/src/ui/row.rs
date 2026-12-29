@@ -11,7 +11,9 @@ use shortcutkit_core::headless::KeyBindingsEntry;
 use shortcutkit_core::shortcut::{Platform, ShortcutKind};
 
 use crate::registry::{GpuiShortcutRegistry, RegistryEvent};
-use crate::ui::conflicts::{ConflictPopover, ConflictStripe};
+use crate::ui::conflicts::{
+    ConflictPopover, ConflictStripe, format_conflict_summary, highest_conflict_severity,
+};
 use crate::ui::recorder::{RecorderEvent, ScopedShortcutRecorder};
 use crate::ui::scope_policy::ScopePolicy;
 
@@ -368,14 +370,20 @@ impl Render for ShortcutRowView {
             });
 
         let weak = cx.weak_entity();
+        let mut conflict_popover =
+            ConflictPopover::new((row_id.clone(), "conflicts"), self.conflicts.clone())
+                .platform(self.platform);
+        if let Some(severity) = highest_conflict_severity(&self.conflicts) {
+            let summary = format_conflict_summary(severity, self.conflicts.len());
+            conflict_popover =
+                conflict_popover.accessibility_label(format!("{}: {summary}", self.display_name));
+        }
+
         let mut right = h_flex()
             .gap_2()
             .items_center()
             .flex_shrink_0()
-            .child(
-                ConflictPopover::new((row_id.clone(), "conflicts"), self.conflicts.clone())
-                    .platform(self.platform),
-            )
+            .child(conflict_popover)
             .child(self.primary_recorder.clone())
             .child(self.alt_recorder.clone());
 

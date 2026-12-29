@@ -1304,3 +1304,764 @@ fn global_recorder_exposes_validation_error_alert_in_accesskit_tree(cx: &mut Tes
             .is_some_and(|msg| msg.contains("Fn"))
     );
 }
+
+struct PreferencesJourneyShell {
+    before_focus: FocusHandle,
+    prefs: Entity<ShortcutPreferencesView>,
+}
+
+impl Render for PreferencesJourneyShell {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui_component::v_flex()
+            .size_full()
+            .gap_2()
+            .child(
+                div()
+                    .id("before-preferences")
+                    .role(Role::Button)
+                    .aria_label("Before preferences")
+                    .track_focus(&self.before_focus)
+                    .child("Before preferences"),
+            )
+            .child(div().flex_1().min_h_0().child(self.prefs.clone()))
+    }
+}
+
+#[gpui::test]
+fn preferences_picker_keyboard_journey_and_accesskit_semantics(cx: &mut TestAppContext) {
+    let (window_handle, _registry, shell, _) =
+        open_in_root(cx, build_registry, |registry, window, cx| {
+            let before_focus = cx.focus_handle().tab_stop(true).tab_index(0);
+            let prefs = cx.new(|cx| {
+                ShortcutPreferencesView::new(
+                    registry,
+                    KeyBindingsPresentation::Standalone {
+                        search: true,
+                        layout: ContextLayout::Picker,
+                    },
+                    KeyBindingsStyle::Regular,
+                    window,
+                    cx,
+                )
+            });
+            PreferencesJourneyShell {
+                before_focus,
+                prefs,
+            }
+        });
+    let (before_focus, prefs) =
+        shell.read_with(cx, |s, _| (s.before_focus.clone(), s.prefs.clone()));
+    let key_bindings = prefs.read_with(cx, |p, _| p.key_bindings().clone());
+    let mut vcx = VisualTestContext::from_window(window_handle.into(), cx);
+    vcx.simulate_accessibility_activation();
+
+    let capture_tree = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let json = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a11y tree captured");
+        common::A11yTree::parse(&json)
+    };
+
+    // Fixture setup only: focus the preceding neighbor control once, then use only user keystrokes.
+    window_handle
+        .update(&mut vcx, |_, window, cx| {
+            window.activate_window();
+            before_focus.focus(window, cx);
+        })
+        .unwrap();
+
+    let initial = capture_tree(&mut vcx);
+    assert_eq!(
+        initial.focused_node().and_then(|n| n.label.as_deref()),
+        Some("Before preferences")
+    );
+    assert!(
+        initial
+            .find_by_role_and_label("SearchInput", "Search shortcuts")
+            .is_some()
+    );
+    assert!(initial.nodes_with_role("Heading").is_empty());
+
+    let picker_list = initial
+        .find_by_role_and_label("TabList", "Shortcut contexts")
+        .expect("context picker tablist");
+    assert_eq!(picker_list.orientation.as_deref(), Some("Horizontal"));
+
+    let canvas_tab = initial
+        .find_by_role_and_label("Tab", "Canvas")
+        .expect("Canvas tab");
+    assert_eq!(canvas_tab.selected, Some(true));
+    assert_eq!(canvas_tab.position_in_set, Some(0));
+    assert_eq!(canvas_tab.size_of_set, Some(2));
+    assert_eq!(
+        canvas_tab.description.as_deref(),
+        Some("Has shortcut conflicts")
+    );
+
+    let global_tab = initial
+        .find_by_role_and_label("Tab", "Global")
+        .expect("Global tab");
+    assert_eq!(global_tab.selected, Some(false));
+    assert_eq!(global_tab.position_in_set, Some(1));
+    assert_eq!(global_tab.size_of_set, Some(2));
+    assert_eq!(global_tab.description, None);
+
+    let rect_conflict = initial
+        .find_by_role_and_label("Button", "Rectangle Tool: 1 shortcut conflict")
+        .expect("Rectangle Tool conflict button");
+    assert_eq!(rect_conflict.expanded, Some(false));
+    assert_eq!(
+        rect_conflict.description.as_deref(),
+        Some("Show shortcut conflicts")
+    );
+
+    // Tab from preceding neighbor through HintPreferencesView into Search shortcuts.
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Show shortcut hints")
+    );
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Once per session")
+    );
+    vcx.simulate_keystrokes("tab");
+    let on_search = capture_tree(&mut vcx);
+    assert_eq!(
+        on_search.focused_node().map(|n| n.role.as_str()),
+        Some("SearchInput")
+    );
+    assert_eq!(
+        on_search.focused_node().and_then(|n| n.label.as_deref()),
+        Some("Search shortcuts")
+    );
+
+    // Typing into Search filters bindings and exposes visible context group heading while picker hides.
+    vcx.simulate_keystrokes("s h a p e");
+    vcx.run_until_parked();
+    let while_searching = capture_tree(&mut vcx);
+    assert_eq!(
+        key_bindings.read_with(&vcx, |v, _| v.search_query().to_string()),
+        "shape"
+    );
+    assert!(
+        while_searching
+            .find_by_role_and_label("TabList", "Shortcut contexts")
+            .is_none()
+    );
+    let search_headings = while_searching.nodes_with_role("Heading");
+    assert_eq!(search_headings.len(), 1);
+    assert_eq!(search_headings[0].label.as_deref(), Some("Canvas"));
+    assert_eq!(search_headings[0].level, Some(3));
+    assert!(
+        while_searching
+            .find_by_role_and_label("Button", "Rectangle Tool primary shortcut: R")
+            .is_some()
+    );
+    assert!(
+        while_searching
+            .find_by_role_and_label("Button", "Open Palette primary shortcut: ⌘K")
+            .is_none()
+    );
+
+    // Clear search via keyboard; picker returns and per-context heading hides again.
+    vcx.simulate_keystrokes("cmd-a backspace");
+    vcx.run_until_parked();
+    let cleared = capture_tree(&mut vcx);
+    assert!(key_bindings.read_with(&vcx, |v, _| v.search_query().is_empty()));
+    assert!(
+        cleared
+            .find_by_role_and_label("TabList", "Shortcut contexts")
+            .is_some()
+    );
+    assert!(cleared.nodes_with_role("Heading").is_empty());
+
+    // Tab from Search skips disabled Reset All and lands on selected context tab (Canvas).
+    vcx.simulate_keystrokes("tab");
+    let on_canvas_tab = capture_tree(&mut vcx);
+    assert_eq!(
+        on_canvas_tab.focused_node().map(|n| n.role.as_str()),
+        Some("Tab")
+    );
+    assert_eq!(
+        on_canvas_tab
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Canvas")
+    );
+
+    // Arrow Right moves focus to Global without changing selection until Enter activates it.
+    vcx.simulate_keystrokes("right");
+    let on_global_tab = capture_tree(&mut vcx);
+    assert_eq!(
+        on_global_tab
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Global")
+    );
+    assert_eq!(
+        key_bindings.read_with(&vcx, |v, _| v.selected_context_id().map(str::to_string)),
+        Some("canvas".to_string())
+    );
+
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let after_select_global = capture_tree(&mut vcx);
+    assert_eq!(
+        key_bindings.read_with(&vcx, |v, _| v.selected_context_id().map(str::to_string)),
+        Some("global".to_string())
+    );
+    assert_eq!(
+        after_select_global
+            .find_by_role_and_label("Tab", "Global")
+            .and_then(|n| n.selected),
+        Some(true)
+    );
+    assert_eq!(
+        after_select_global
+            .find_by_role_and_label("Tab", "Canvas")
+            .and_then(|n| n.selected),
+        Some(false)
+    );
+    assert!(
+        after_select_global
+            .find_by_role_and_label("Button", "Open Palette primary shortcut: ⌘K")
+            .is_none()
+    );
+    assert!(
+        after_select_global
+            .nodes_with_role("Button")
+            .iter()
+            .any(|n| n
+                .label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("Summon App primary shortcut:")))
+    );
+
+    // Home/End/Left + Space activate Canvas again.
+    vcx.simulate_keystrokes("home");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Canvas")
+    );
+    vcx.simulate_keystrokes("end");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Global")
+    );
+    vcx.simulate_keystrokes("left");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Canvas")
+    );
+    vcx.simulate_keystrokes("space");
+    vcx.run_until_parked();
+    let back_on_canvas = capture_tree(&mut vcx);
+    assert_eq!(
+        key_bindings.read_with(&vcx, |v, _| v.selected_context_id().map(str::to_string)),
+        Some("canvas".to_string())
+    );
+    assert!(
+        back_on_canvas
+            .find_by_role_and_label("Button", "Open Palette primary shortcut: ⌘K")
+            .is_some()
+    );
+
+    // Tab exits the single-stop TabList and reaches the conflict popover trigger button.
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette primary shortcut: ⌘K")
+    );
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette alternate shortcut: Add alt…")
+    );
+    vcx.simulate_keystrokes("tab");
+    let on_conflict_btn = capture_tree(&mut vcx);
+    assert_eq!(
+        on_conflict_btn
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Rectangle Tool: 1 shortcut conflict")
+    );
+    assert_eq!(
+        on_conflict_btn.focused_node().and_then(|n| n.expanded),
+        Some(false)
+    );
+
+    // Enter opens the conflict popover with accessible Dialog, List, and conflict description text.
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let popover_open = capture_tree(&mut vcx);
+    assert_eq!(
+        popover_open
+            .find_by_role_and_label("Button", "Rectangle Tool: 1 shortcut conflict")
+            .and_then(|n| n.expanded),
+        Some(true)
+    );
+    assert!(!popover_open.nodes_with_role("Dialog").is_empty());
+    assert!(
+        popover_open
+            .find_by_role_and_label("List", "Shortcut conflicts")
+            .is_some()
+    );
+    let conflict_items = popover_open.nodes_with_role("ListItem");
+    assert_eq!(conflict_items.len(), 1);
+    let conflict_text = conflict_items[0].label.as_deref().unwrap_or("");
+    assert!(conflict_text.contains("Duplicate shortcut"));
+    assert!(conflict_text.contains("canvas.rect"));
+    assert!(conflict_text.contains("canvas.dup"));
+
+    // Escape dismisses the popover and returns focus to the conflict trigger button.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let popover_closed = capture_tree(&mut vcx);
+    assert!(popover_closed.nodes_with_role("Dialog").is_empty());
+    assert!(
+        popover_closed
+            .find_by_role_and_label("List", "Shortcut conflicts")
+            .is_none()
+    );
+    assert_eq!(
+        popover_closed
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Rectangle Tool: 1 shortcut conflict")
+    );
+    assert_eq!(
+        popover_closed.focused_node().and_then(|n| n.expanded),
+        Some(false)
+    );
+
+    // Space also opens the popover, and Escape dismisses and returns focus.
+    vcx.simulate_keystrokes("space");
+    vcx.run_until_parked();
+    assert!(!capture_tree(&mut vcx).nodes_with_role("Dialog").is_empty());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let after_space_escape = capture_tree(&mut vcx);
+    assert!(after_space_escape.nodes_with_role("Dialog").is_empty());
+    assert_eq!(
+        after_space_escape
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Rectangle Tool: 1 shortcut conflict")
+    );
+
+    // Shift+Tab walks cleanly backward from conflict button -> row recorders -> context picker -> Search.
+    vcx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette alternate shortcut: Add alt…")
+    );
+    vcx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Open Palette primary shortcut: ⌘K")
+    );
+    vcx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Canvas")
+    );
+    vcx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Search shortcuts")
+    );
+
+    // Focus Canvas tab first, then mouse click Global tab: both selection and focus move to Global.
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Canvas")
+    );
+    let global_tab_pos = vcx
+        .debug_bounds("shortcutkit-context-tab-1")
+        .expect("Global context tab bounds")
+        .center();
+    vcx.simulate_click(global_tab_pos, Modifiers::default());
+    vcx.run_until_parked();
+    let after_mouse_select = capture_tree(&mut vcx);
+    assert_eq!(
+        key_bindings.read_with(&vcx, |v, _| v.selected_context_id().map(str::to_string)),
+        Some("global".to_string())
+    );
+    assert_eq!(
+        after_mouse_select
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Global")
+    );
+    assert_eq!(
+        after_mouse_select
+            .find_by_role_and_label("Tab", "Global")
+            .and_then(|n| n.selected),
+        Some(true)
+    );
+    // Pressing Enter afterwards keeps Global selected (no stale focus on Canvas).
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(
+        key_bindings.read_with(&vcx, |v, _| v.selected_context_id().map(str::to_string)),
+        Some("global".to_string())
+    );
+}
+
+#[gpui::test]
+fn preferences_stacked_exposes_visible_context_headings_and_empty_search_status(
+    cx: &mut TestAppContext,
+) {
+    let (window_handle, _registry, shell, _) =
+        open_in_root(cx, build_registry, |registry, window, cx| {
+            let before_focus = cx.focus_handle().tab_stop(true).tab_index(0);
+            let prefs = cx.new(|cx| {
+                ShortcutPreferencesView::new(
+                    registry,
+                    KeyBindingsPresentation::Standalone {
+                        search: true,
+                        layout: ContextLayout::Stacked,
+                    },
+                    KeyBindingsStyle::Regular,
+                    window,
+                    cx,
+                )
+            });
+            PreferencesJourneyShell {
+                before_focus,
+                prefs,
+            }
+        });
+    let before_focus = shell.read_with(cx, |s, _| s.before_focus.clone());
+    let mut vcx = VisualTestContext::from_window(window_handle.into(), cx);
+    vcx.simulate_accessibility_activation();
+
+    let capture_tree = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let json = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a11y tree captured");
+        common::A11yTree::parse(&json)
+    };
+
+    window_handle
+        .update(&mut vcx, |_, window, cx| {
+            window.activate_window();
+            before_focus.focus(window, cx);
+        })
+        .unwrap();
+
+    let stacked = capture_tree(&mut vcx);
+    assert!(
+        stacked
+            .find_by_role_and_label("SearchInput", "Search shortcuts")
+            .is_some()
+    );
+    assert!(
+        stacked
+            .find_by_role_and_label("TabList", "Shortcut contexts")
+            .is_none()
+    );
+    let headings: Vec<(&str, Option<u64>)> = stacked
+        .nodes_with_role("Heading")
+        .into_iter()
+        .filter_map(|n| n.label.as_deref().map(|label| (label, n.level)))
+        .collect();
+    assert!(headings.contains(&("Canvas", Some(3))));
+    assert!(headings.contains(&("Global", Some(3))));
+    assert_eq!(headings.len(), 2);
+
+    // Tab into search and enter a query with no matches; Status node announces the empty state.
+    vcx.simulate_keystrokes("tab tab tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Search shortcuts")
+    );
+    vcx.simulate_keystrokes("z z z z");
+    vcx.run_until_parked();
+    let empty = capture_tree(&mut vcx);
+    assert!(empty.nodes_with_role("Heading").is_empty());
+    assert!(
+        empty
+            .find_by_role_and_label("Status", "No shortcuts match your search.")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn conflict_popover_warning_labels_and_mouse_click_work(cx: &mut TestAppContext) {
+    use gpui_shortcutkit::core::conflicts::{Conflict, Occurrence};
+    use gpui_shortcutkit::core::shortcut::KeyboardLayoutFamily;
+    use gpui_shortcutkit::ui::ConflictPopover;
+
+    struct WarningPopoverView {
+        conflicts: Vec<Conflict>,
+    }
+
+    impl Render for WarningPopoverView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            gpui_component::h_flex().p_4().child(
+                div()
+                    .debug_selector(|| "warn-popover-trigger-wrap".to_string())
+                    .child(
+                        ConflictPopover::new("warn-popover", self.conflicts.clone())
+                            .platform(Platform::MacOs),
+                    ),
+            )
+        }
+    }
+
+    let conflicts = vec![
+        Conflict::SystemShared {
+            action: Occurrence::new("app", "spot", sc("cmd+space")),
+        },
+        Conflict::LayoutExclusiveKey {
+            occurrence: Occurrence::new("app", "iso", sc("iso-section")),
+            layout: KeyboardLayoutFamily::Iso,
+        },
+    ];
+    let (window_handle, _registry, _view, _) = open_in_root(cx, build_registry, move |_, _, _| {
+        WarningPopoverView { conflicts }
+    });
+    let mut vcx = VisualTestContext::from_window(window_handle.into(), cx);
+    vcx.simulate_accessibility_activation();
+
+    let capture_tree = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let json = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a11y tree captured");
+        common::A11yTree::parse(&json)
+    };
+
+    let closed = capture_tree(&mut vcx);
+    let trigger = closed
+        .find_by_role_and_label("Button", "2 shortcut warnings")
+        .expect("warning conflict button");
+    assert_eq!(trigger.expanded, Some(false));
+    assert_eq!(
+        trigger.description.as_deref(),
+        Some("Show shortcut warnings")
+    );
+
+    // Tab to the warning button and open with Enter; verify warning list and both items.
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("2 shortcut warnings")
+    );
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let open = capture_tree(&mut vcx);
+    assert!(
+        open.find_by_role_and_label("List", "Shortcut warnings")
+            .is_some()
+    );
+    let items = open.nodes_with_role("ListItem");
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().any(|n| {
+        n.label
+            .as_deref()
+            .is_some_and(|l| l.contains("system shortcut"))
+    }));
+    assert!(
+        items
+            .iter()
+            .any(|n| n.label.as_deref().is_some_and(|l| l.contains("ISO")))
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let closed_again = capture_tree(&mut vcx);
+    assert!(closed_again.nodes_with_role("Dialog").is_empty());
+    assert_eq!(
+        closed_again.focused_node().and_then(|n| n.label.as_deref()),
+        Some("2 shortcut warnings")
+    );
+
+    // Mouse click still opens and toggles the conflict popover.
+    let trigger_pos = vcx
+        .debug_bounds("warn-popover-trigger-wrap")
+        .expect("warning popover trigger bounds")
+        .center();
+    vcx.simulate_click(trigger_pos, Modifiers::default());
+    vcx.run_until_parked();
+    let opened_by_mouse = capture_tree(&mut vcx);
+    assert!(!opened_by_mouse.nodes_with_role("Dialog").is_empty());
+    assert_eq!(
+        opened_by_mouse
+            .find_by_role_and_label("Button", "2 shortcut warnings")
+            .and_then(|n| n.expanded),
+        Some(true)
+    );
+    vcx.simulate_click(trigger_pos, Modifiers::default());
+    vcx.run_until_parked();
+    let closed_by_mouse = capture_tree(&mut vcx);
+    assert!(closed_by_mouse.nodes_with_role("Dialog").is_empty());
+    assert_eq!(
+        closed_by_mouse
+            .find_by_role_and_label("Button", "2 shortcut warnings")
+            .and_then(|n| n.expanded),
+        Some(false)
+    );
+}
+
+#[gpui::test]
+fn context_picker_enter_inside_confirm_dialog_selects_without_confirming_dialog(
+    cx: &mut TestAppContext,
+) {
+    let confirmed = Rc::new(RefCell::new(0usize));
+    let confirmed_cb = Rc::clone(&confirmed);
+
+    let (window_handle, registry, _view, _) = open_in_root(cx, build_registry, |_, _, _| EmptyView);
+    let mut vcx = VisualTestContext::from_window(window_handle.into(), cx);
+    vcx.simulate_accessibility_activation();
+
+    let (before_focus, key_bindings) = window_handle
+        .update(&mut vcx, |_, window, cx| {
+            let before_focus = cx.focus_handle().tab_stop(true).tab_index(0);
+            let kb = cx.new(|cx| {
+                KeyBindingsView::new(
+                    registry.clone(),
+                    None,
+                    KeyBindingsPresentation::Standalone {
+                        search: false,
+                        layout: ContextLayout::Picker,
+                    },
+                    KeyBindingsStyle::Regular,
+                    window,
+                    cx,
+                )
+            });
+            let before_for_dialog = before_focus.clone();
+            let kb_for_dialog = kb.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                let confirmed_ok = Rc::clone(&confirmed_cb);
+                dialog
+                    .on_ok(move |_, _, _| {
+                        *confirmed_ok.borrow_mut() += 1;
+                        true
+                    })
+                    .child(
+                        gpui_component::v_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("before-picker-in-dialog")
+                                    .role(Role::Button)
+                                    .aria_label("Before picker")
+                                    .track_focus(&before_for_dialog)
+                                    .child("Before picker"),
+                            )
+                            .child(kb_for_dialog.clone()),
+                    )
+            });
+            (before_focus, kb)
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+    window_handle
+        .update(&mut vcx, |_, window, cx| {
+            window.activate_window();
+            before_focus.focus(window, cx);
+        })
+        .unwrap();
+
+    let capture_tree = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let json = vcx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("a11y tree captured");
+        common::A11yTree::parse(&json)
+    };
+
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Before picker")
+    );
+
+    // Tab from neighboring control onto Canvas tab, Right to Global, Enter to select Global.
+    vcx.simulate_keystrokes("tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Canvas")
+    );
+    vcx.simulate_keystrokes("right");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Global")
+    );
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    assert_eq!(
+        *confirmed.borrow(),
+        0,
+        "dialog must not confirm on picker Enter"
+    );
+    assert!(
+        window_handle
+            .update(&mut vcx, |_, window, cx| window.has_active_dialog(cx))
+            .unwrap(),
+        "dialog must remain open after picker Enter"
+    );
+    assert_eq!(
+        key_bindings.read_with(&vcx, |v, _| v.selected_context_id().map(str::to_string)),
+        Some("global".to_string())
+    );
+
+    // When focus leaves the picker (Shift+Tab back to Before picker), Dialog's Confirm still works on Enter.
+    vcx.simulate_keystrokes("shift-tab");
+    assert_eq!(
+        capture_tree(&mut vcx)
+            .focused_node()
+            .and_then(|n| n.label.as_deref()),
+        Some("Before picker")
+    );
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(
+        *confirmed.borrow(),
+        1,
+        "parent dialog Confirm must still work when focus is outside picker"
+    );
+}

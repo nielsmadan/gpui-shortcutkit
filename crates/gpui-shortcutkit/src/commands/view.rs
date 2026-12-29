@@ -523,7 +523,7 @@ impl CommandPaletteView {
                 el.aria_keyshortcuts(shortcut)
             })
             .aria_selected(selected)
-            .aria_position_in_set(index + 1)
+            .aria_position_in_set(index)
             .aria_size_of_set(total)
             .w_full()
             .items_center()
