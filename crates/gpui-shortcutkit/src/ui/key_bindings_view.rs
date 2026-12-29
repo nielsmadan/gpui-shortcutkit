@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    App, AppContext, Context, ElementId, Entity, EventEmitter, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, Role, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, accesskit::Orientation, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
@@ -56,6 +57,7 @@ impl EventEmitter<ContextPickerEvent> for ContextPickerView {}
 pub struct ContextPickerView {
     items: Vec<ContextPickerItem>,
     selected_index: usize,
+    focus_handles: Vec<FocusHandle>,
 }
 
 impl ContextPickerView {
@@ -66,6 +68,7 @@ impl ContextPickerView {
         Self {
             items,
             selected_index,
+            focus_handles: Vec::new(),
         }
     }
 
@@ -79,6 +82,7 @@ impl ContextPickerView {
         self.selected_index = selected_context_id
             .and_then(|id| self.items.iter().position(|item| item.context_id == id))
             .unwrap_or_else(|| self.selected_index.min(self.items.len().saturating_sub(1)));
+        self.focus_handles.truncate(self.items.len());
         cx.notify();
     }
 
@@ -91,10 +95,103 @@ impl ContextPickerView {
     pub fn items(&self) -> &[ContextPickerItem] {
         &self.items
     }
+
+    fn sync_focus_handles(&mut self, window: &Window, cx: &mut Context<Self>) -> Vec<FocusHandle> {
+        if self.focus_handles.len() < self.items.len() {
+            self.focus_handles
+                .resize_with(self.items.len(), || cx.focus_handle().tab_stop(false));
+        } else {
+            self.focus_handles.truncate(self.items.len());
+        }
+
+        let stop_index = self
+            .focus_handles
+            .iter()
+            .position(|handle| handle.is_focused(window))
+            .unwrap_or_else(|| self.selected_index.min(self.items.len().saturating_sub(1)));
+
+        for (index, handle) in self.focus_handles.iter_mut().enumerate() {
+            let is_stop = index == stop_index;
+            if handle.tab_stop != is_stop {
+                *handle = handle.clone().tab_stop(is_stop);
+            }
+        }
+        self.focus_handles.clone()
+    }
+
+    fn select_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(item) = self.items.get(index) {
+            self.selected_index = index;
+            let id = item.context_id.clone();
+            cx.emit(ContextPickerEvent::Selected(id));
+            cx.notify();
+        }
+    }
+
+    fn focus_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.focus_handles.len() {
+            return;
+        }
+        for (i, handle) in self.focus_handles.iter_mut().enumerate() {
+            let is_target = i == index;
+            if handle.tab_stop != is_target {
+                *handle = handle.clone().tab_stop(is_target);
+            }
+        }
+        self.focus_handles[index].focus(window, cx);
+        cx.notify();
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = &event.keystroke.modifiers;
+        if self.items.is_empty() || m.control || m.alt || m.platform || m.function || m.shift {
+            return;
+        }
+        let Some(focused_index) = self
+            .focus_handles
+            .iter()
+            .position(|handle| handle.is_focused(window))
+        else {
+            return;
+        };
+
+        let len = self.items.len();
+        match event.keystroke.key.as_str() {
+            "left" => {
+                let target = if focused_index == 0 {
+                    len - 1
+                } else {
+                    focused_index - 1
+                };
+                self.focus_index(target, window, cx);
+            }
+            "right" => {
+                let target = (focused_index + 1) % len;
+                self.focus_index(target, window, cx);
+            }
+            "home" => {
+                self.focus_index(0, window, cx);
+            }
+            "end" => {
+                self.focus_index(len - 1, window, cx);
+            }
+            "enter" | "space" => {
+                self.select_index(focused_index, cx);
+            }
+            _ => return,
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
 }
 
 impl Render for ContextPickerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let danger_color = cx.theme().danger;
         let warning_color = cx.theme().warning;
         let bg = cx.theme().secondary;
@@ -102,11 +199,19 @@ impl Render for ContextPickerView {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
+        let ring = cx.theme().ring;
+        let transparent = cx.theme().transparent;
         let entity_id = cx.entity_id();
         let weak = cx.weak_entity();
+        let handles = self.sync_focus_handles(window, cx);
+        let total = self.items.len();
 
         let mut bar = h_flex()
             .id(("shortcutkit-context-picker", entity_id))
+            .role(Role::TabList)
+            .aria_label("Shortcut contexts")
+            .aria_orientation(Orientation::Horizontal)
+            .on_key_down(cx.listener(Self::handle_key_down))
             .w_full()
             .flex_wrap()
             .gap_1()
@@ -114,36 +219,49 @@ impl Render for ContextPickerView {
             .rounded_md()
             .bg(bg);
 
-        for (index, item) in self.items.iter().enumerate() {
+        for ((index, item), handle) in self.items.iter().enumerate().zip(handles) {
             let is_selected = index == self.selected_index;
+            let is_focused = handle.is_focused(window);
+            let severity_description = item.highest_severity.map(|severity| match severity {
+                ConflictSeverity::Error => "Has shortcut conflicts",
+                ConflictSeverity::Warning => "Has shortcut warnings",
+            });
             let weak = weak.clone();
             let mut pill = h_flex()
                 .id(("shortcutkit-context-tab", index))
+                .debug_selector(move || format!("shortcutkit-context-tab-{index}"))
+                .role(Role::Tab)
+                .aria_label(item.display_name.clone())
+                .when_some(severity_description, |el, desc| el.aria_description(desc))
+                .aria_selected(is_selected)
+                .aria_position_in_set(index)
+                .aria_size_of_set(total)
+                .track_focus(&handle)
                 .items_center()
                 .gap_1p5()
                 .px_2p5()
                 .py_1()
                 .rounded_sm()
+                .border_1()
+                .border_color(if is_focused {
+                    ring
+                } else if is_selected {
+                    border
+                } else {
+                    transparent
+                })
                 .text_xs()
                 .cursor_pointer()
                 .when(is_selected, |el| {
-                    el.bg(active_bg)
-                        .text_color(fg)
-                        .border_1()
-                        .border_color(border)
-                        .shadow_xs()
+                    el.bg(active_bg).text_color(fg).shadow_xs()
                 })
                 .when(!is_selected, |el| {
                     el.text_color(muted).hover(|el| el.text_color(fg))
                 })
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        if let Some(item) = this.items.get(index) {
-                            this.selected_index = index;
-                            let id = item.context_id.clone();
-                            cx.emit(ContextPickerEvent::Selected(id));
-                            cx.notify();
-                        }
+                        this.focus_index(index, window, cx);
+                        this.select_index(index, cx);
                     });
                 })
                 .child(item.display_name.clone());
@@ -479,10 +597,13 @@ impl Render for KeyBindingsView {
             let mut toolbar = h_flex().w_full().gap_2().items_center().justify_between();
             if show_search {
                 toolbar = toolbar.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.search_input).small().cleanable(true)),
+                    div().flex_1().min_w_0().child(
+                        Input::new(&self.search_input)
+                            .role(Role::SearchInput)
+                            .aria_label("Search shortcuts")
+                            .small()
+                            .cleanable(true),
+                    ),
                 );
             } else {
                 toolbar = toolbar.child(div().flex_1());
@@ -515,30 +636,42 @@ impl Render for KeyBindingsView {
             .gap_4();
 
         if groups_to_render.is_empty() {
+            let empty_text = if is_searching {
+                "No shortcuts match your search."
+            } else {
+                "No shortcuts configured."
+            };
             list = list.child(
                 div()
+                    .id(("shortcutkit-bindings-empty", entity_id))
+                    .role(Role::Status)
+                    .aria_label(empty_text)
                     .py_6()
                     .text_sm()
                     .text_color(muted)
-                    .child(if is_searching {
-                        "No shortcuts match your search."
-                    } else {
-                        "No shortcuts configured."
-                    }),
+                    .child(empty_text),
             );
         } else {
-            for group in groups_to_render {
+            for (group_idx, group) in groups_to_render.into_iter().enumerate() {
                 let mut section = v_flex().w_full().gap_1();
                 if self.context_id.is_none() && !show_picker {
+                    let heading_id = ElementId::Name(SharedString::from(format!(
+                        "shortcutkit-group-heading-{entity_id:?}-{group_idx}"
+                    )));
+                    let heading_label: SharedString = group.display_name.into();
                     section = section.child(
                         div()
+                            .id(heading_id)
+                            .role(Role::Heading)
+                            .aria_level(3)
+                            .aria_label(heading_label.clone())
                             .px_2()
                             .pb_1()
                             .border_b_1()
                             .border_color(border_color)
                             .text_xs()
                             .text_color(fg)
-                            .child(group.display_name),
+                            .child(heading_label),
                     );
                 }
                 for entry in group.entries {
