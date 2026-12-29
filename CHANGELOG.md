@@ -4,6 +4,13 @@
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.2.0 - 2026-12-29
+
+### Features
+
+- Add keyboard and screen reader accessibility to palette, legend, and recorder (#5)
+- Add keyboard and screen reader accessibility to shortcut preferences (#6)
+
 ## 0.1.1 - 2026-12-27
 
 ### Fixes
